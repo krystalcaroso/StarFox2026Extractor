@@ -35,6 +35,7 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * `vzip.py`: archive reader.
 * `resolve.py` / `fastfnv.py`: hashing.
 * `extract.py`: extractor.
+* `sg_defaults.py`: a shader graph's compiled-in default uniforms and textures (used by `model_export.py`).
 
 ## Audio (Wwise 2024-era, bank v154)
 * `wwise.py`: bank parser (DIDX/DATA embedded media, HIRC objects).
@@ -72,8 +73,12 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 ## Models (`model_export.py extracted models_out`)
 * Writes glTF 2.0 binaries: `models_out/<path>.gr2.glb` / `.fbx.glb`, one per `_vrender_model_t` import.
   * Imports whose root is an animation, timeline or physics mesh are skipped (9,725 files).
-  * `--lods` adds every LOD as its own mesh (default: LOD0 only), `--filter SUBSTR`, `-j N`, `--force`.
+  * `--lods` adds every LOD as its own mesh (default: LOD0 only), `--filter SUBSTR`, `--list FILE` (output paths relative to out), `-j N`, `--force`.
   * Before running, build `work/guid_index.json` with `guid_index.py extracted work/guid_index.json` (GUID → asset path).
+* Texture roles (`pick_tex`, shared with `level_export.py`): binding names from `ROLE_NAMES` in priority order, except that generic names (`_texture`, `_texture_NN`) are classified by the file suffix (`_a`/`_bc`/`_d` colour, `_n` normal, `_rmao`, `_e`): e.g. `venom2_unique_blend` binds `_rmao` as `_texture` and the colour map as `_texture_01`. Before this, 98 models had RMAO as colour (magenta) or no normal/RMAO.
+  * Never colour: terrain blend masks (`*_blend*`), splat maps (`_spt`, `_splat`) and engine colour fills (`/data/game/textures/red.png` etc.). Before this, Fichina's ground rendered red (22 models).
+  * Layered terrain shaders without a layer 01 take the lowest `_BC_NN` / `_N_NN` / `_RMAO_NN` present; `_BaseColor_Channel_NN` / `_BaseNormal_Channel_NN` count as numbered layers. Splat terrain whose channel-01 albedo is compiled into the graph (Katina's ground plane, the Corneria grounds) takes the albedo next to `_RMAO_Channel_01`.
+* Water (`water_far*` shaders, `special_material`, shared with `level_export.py`): baseColor = `WaterColor_Sediment`, roughness = `RoughnessMinimum`, ocean normals. The game adds sky reflections and highlights, which a viewer's environment lighting stands in for.
 * Preview: `preview.py file.glb out.png` (matplotlib render of the bind pose).
 
 ### Container: VIPR / GARD "vbin-2" (`vbin.py`, generic, driven by the reflection DB)
@@ -125,12 +130,15 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
   * Shader-specific inputs (for example fur `_fur_direction_map` / `_height_texture`) are left in `extras`.
   * `.model` overrides are matched to mesh slots by `name_hash`, falling back to name. The `.model` `slot` numbers can be stale; `sk_andrew` was shifted by one.
   * Unbound shader parameters fall back to the shader graph's default texture (`SG_DEFAULTS`). The fur-card graph defaults `_VAHAlpha` to `characters/shared/textures/t_chr_shared_fur_cards_var.png`.
-  * Fur cards (`sg_chr_shared_furcard` and `sg_chr_fox_fur`, which share an identical depth pre-pass):
+  * Fur cards (`sg_chr_shared_furcard`, `sg_chr_fox_fur`, and also `sg_chr_shared_feather` (Falco) and `sg_boss_hair` (Andross), all four sharing an identical depth pre-pass):
     * UV0 samples the strand atlas (`_VAHAlpha`); UV1 samples the fur colour (`_BaseColor`).
     * Cutout (from the disassembly): with `a = VAH.a` and `c = AlphaClip` (default 0.5), compute `v = c<0.5 ? 2ac : 1−(2−2a)(1−c)` and keep the pixel if `v ≥ 0.5`. In glTF terms that's `alphaCutoff = 0.25/c` when c < 0.5, otherwise `1 − 0.25/(1−c)`.
     * Export: the base texture is a white `*.cutout.png` carrying the strand alpha on UV0, with `MASK`, double-sided. Card colour (`_BaseColor` sampled on UV1) is averaged per triangle and k-means-clustered into 12 colours. By default there are 24 colours, each applied as `baseColorFactor` on the shared white cutout. `--fur-baked-colors` instead uses 12 pre-tinted cutouts (`*.cutout.tint_rrggbb.png`) and constant fur roughness, for viewers that ignore factors. `extras.color_linear` keeps the exact colour.
     * Colour isn't stored in `COLOR_0`, because some viewers ignore vertex colour: macOS Preview/USDZ rendered every card white.
   * Untextured blended materials (lenses, visors) become clear glass: `Glass_Tint` (if present) at alpha 0.25, roughness 0.05.
+  * Draw calls whose material has `render_type` `k_vrender_material_type_disabled` (`disabled.material_instance`, e.g. the eye covering in the comms models) are skipped: the engine never draws them.
+  * Shader-graph defaults (`sg_defaults.py`, survey in `work/sg_defaults.json`): uniforms a material instance doesn't set fall back to the graph's compiled-in values (merged into `extras.uniforms`). Default *texture* bindings are applied only for the lens graphs; elsewhere they're recorded in `extras.default_textures` (most are black placeholders; the rest are scaled/masked by graph logic not yet ported).
+  * Character lenses (`chr_lens_lit` / `chr_lens`, disassembled in work/nvdisasm/lens_0.sass, lensunlit_0.sass): mask texture R/G/B = projector/edge/lines. Colour `lerp(lerp(Color_Base, Color_Projector, R*Op_Projector), Color_Lines, B*Op_Lines)`, strength `(G*Op_Edge + Op_Base + B*Op_Lines) * scanline(uv*ScanlineScale) + R*Op_Projector`, output `colour*sat(S)` (premultiplied) over lit dark glass. Baked to emissive + base alpha (`lens_bake`), scanline scroll frozen at time 0.
 * Shell fur (`fur_vertex_color*.shader_graph`, 27 material instances):
   * The fur draw call is N coincident copies of the skin, with the layer height `h` in vertex colour R (32 layers on Fox).
   * `shell_fur.py` is an exact port of the game's shaders, recovered by disassembly (see below).
@@ -193,6 +201,26 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * Alpha is dropped when the source had none or it's fully opaque. Images whose R, G and B are equal are written as L (greyscale).
 * Data ordering: `rmao` is R = roughness, G = metal, B = AO. UVs are V-down, matching the image orientation directly (checked on Fox).
 
+## Levels (`level_export.py extracted models_out textures_out levels_out`)
+* `.level` is vjson: `segments[0].exported_objects[].entities[]`, each entity {name, guid, disabled?, components[], children[]}. Component vtables are either engine type hashes (`00000001-0000-0000-…`) or the GUID of a `.vscript` (look them up in `work/guid_index.json`).
+* Transform: vtable `…4ceb-d2a532c085ba`, fields `position` / `rotation` (quaternion x, y, z, w) / `scale`. Omitted fields and components take the default (0, identity, 1); a quaternion with `w` omitted has w = √(1 − x² − y² − z²). Local matrix = T·R·S; children inherit. `inherit_mask` (281 uses) is ignored.
+* Models: any component with a `_model` field (the engine model component `…2de7-15e06f1cd63c` and script components such as `model_material_overrides.vscript`). `_model` is a `.model` asset → `model` (mesh GUID) → the mesh's `.fbx.import` → `models_out/<path>.glb`. Optional `pivot_position` / `pivot_rotation` / `pivot_scale` place the mesh under the entity; `visible: false` hides it; `material_slot_overrides` [{slot_name, material_instance}] replace materials on top of the `.model`'s own `material_overrides`.
+* Prefabs: `prefab.vscript` components instance another `.level` (`level` GUID) under the entity. `prefab_overrides` [{component: {guid, path_hash, debug_description}, field_name, value_storage}] patch fields of components inside the prefab. Values: `bool_value` (omitted = false), `int_value`, `float_value`, `vec3f_value` / `vec4f_value` (omitted axes = 0), `handle` (a GUID for `k_vm_type_ref`; omitted = none), `list_handle`. Overrides are matched by component GUID; outer prefabs win over inner ones. `path_hash` (which nested instance is meant) is ignored, so an override on one of two copies of the same nested prefab applies to both.
+* Of 3,975 levels, 1,895 are used as prefabs by others. The 370 with a `.level.package` are the ones the game loads directly; minus the preload lists, 289 remain, 219 of them with models. No placed model is missing from `models_out`.
+* Output: one glb per level; each distinct source glb's buffers, meshes and materials are copied once, and every placement copies its node tree (and skin, re-pointed at the copied joints). Engine space is Z-up with a single Y-up root node.
+
+## Texture atlases (`atlas_export.py extracted textures_out`)
+* `_vrender_atlas_t`: `texture` is a BC7 2D-array `_vrender_texture_t` stored linearly (`layout` 0, layer i at `i * slice_bytes`), plus parallel `keys` / `areas` vectors. `areas[i]` = {atlas_x, atlas_y, atlas_layer, width, height}.
+* `keys[i]` = fnv1a64 of the source texture path with a leading slash (`/data/.../x.png`), the same hash as archive names but without stripping the slash.
+* 107 atlases, 266 entries: 224 resolve to textures that exist as standalone `.import` files. Of the 18 distinct remaining keys, 11 resolve from paths in `.level`/`.json`/`.csv` files (copies of the laser-damage decals in the Granga boss and a whitebox folder, `gobo_venomcrack_01`, a lighting-test gradient); 7 stay unnamed.
+
+## Fonts (`font_export.py extracted fonts_out`)
+* `_vrender_font_t` holds the original TTF/OTF in its `data` buffer (segment base + buffer offset), plus rasterisation settings (`glyph_range`, oversampling, sizes).
+
+## Text (`text_export.py extracted text_out`)
+* `*.locs_strings` are JSON: `exported_objects` with `id`, `type`, `attributes` (`vo.speaker`, `vo.time`, `legacy.id`, per-language subtitle split points) and `translations` [{language: {language, country}, text}]. The translation without a language is US English. 14 languages including en-gb, which has no voice-over.
+* `eclipse.locs_config` lists locales, number formats and the audio language for each.
+
 ## GPU shader disassembly
 * NVN gen2 shader blob layout:
   * `u32 magic 0x19866891`, `u32 code_size` at +4;
@@ -201,6 +229,7 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * The code is NVIDIA Ampere SASS. NVIDIA's `nvdisasm`, part of the CUDA toolkit (Linux and Windows; the `cuda-nvdisasm` package is enough), decodes it: `nvdisasm -b SM86 shader.code`, where `shader.code` is the code section cut out of the blob.
   * Disassembly isn't needed to run the exporters: the recovered fur shader logic is already ported in `shell_fur.py` and `model_export.py`.
 * Constant banks:
-  * `c[0x5][…]` is the material uniform buffer.
+  * `c[0x5][…]` is the material uniform buffer (byte x = uniform-buffer object offset 16 + x; field offsets from the graph's own typeinfo segment, see sg_defaults.py).
+  * `c[0x6][0x3ac]` multiplies emissive output (engine exposure for emissive); `c[0x6][0x344]` is time.
   * Attributes: vertex `a[0x80]` = position, `a[0x90]` = colour, `a[0xa0]` = uv.
   * Interpolants: fragment `a[0xa0]` = h, `a[0xb0]` = uv.

@@ -14,11 +14,11 @@ Indices are u16 or u32 (decided from the stream size; the enum is not reliable).
 The skeleton is an embedded Granny file_info blob (`skeleton_data`), see granny_skel.py.
 Models are Z-up; a root node rotates them to glTF's Y-up. Units are left as stored.
 """
-import argparse, json, os, struct, sys, traceback
+import argparse, json, os, re, struct, sys, traceback
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import vbin, granny_skel, shell_fur
+import vbin, granny_skel, shell_fur, sg_defaults
 
 FORMATS = {  # stream letters after the index stream
     'k_vrender_vertex_format_p': 'p', 'k_vrender_vertex_format_ps': 'ps', 'k_vrender_vertex_format_pc': 'pc',
@@ -91,7 +91,8 @@ SG_DEFAULTS = {
 }
 # Fur-card graphs (same depth pre-pass, disassembled): a = _VAHAlpha.a at UV0, c = AlphaClip (default 0.5)
 #   v = c < 0.5 ? 2a*c : 1 - (2-2a)(1-c);  keep if v >= 0.5   <=>   a >= cutoff(c) below
-FURCARD_SGS = ('sg_chr_shared_furcard.shader_graph.import', 'sg_chr_fox_fur.shader_graph.import')
+FURCARD_SGS = ('sg_chr_shared_furcard.shader_graph.import', 'sg_chr_fox_fur.shader_graph.import',
+               'sg_chr_shared_feather.shader_graph.import', 'sg_boss_hair.shader_graph.import')   # identical pre-pass (work/nvdisasm/sgfeather_2, sghair_2)
 def card_cutoff(c):
     c = min(max(float(c), 1e-6), 1 - 1e-6)
     return min(1.0, 0.25 / c) if c < 0.5 else max(0.0, 1 - 0.25 / (1 - c))
@@ -121,6 +122,68 @@ def strand_cutout_png(vah_png):
         Image.fromarray(o, 'RGBA').save(tmp, format='PNG', compress_level=6); os.replace(tmp, out)
     return out
 
+_SGD = {}
+def sg_default(extracted, sg_path):
+    """Compiled-in default uniforms / texture bindings of a shader graph (cached; see sg_defaults.py)."""
+    if sg_path not in _SGD:
+        try: _SGD[sg_path] = sg_defaults.read(os.path.join(extracted, sg_path.lstrip('/')), GUIDS)
+        except Exception: _SGD[sg_path] = None
+    return _SGD[sg_path]
+
+# Character lens graphs (disassembled, work/nvdisasm/lens_0.sass + lensunlit_0.sass). M = mask texture (sRGB
+# BC3, R = projector, G = frame/edge, B = lines), s = scanline texture at (uv * ScanlineScale + (0, time)):
+#   C = lerp(lerp(Color_Base, Color_Projector, M.r*Op_Projector), Color_Lines, M.b*Op_Lines)
+#   S = (M.g*Op_Edge + Op_Base + M.b*Op_Lines) * s + M.r*Op_Projector
+#   out.rgb = (C * emissive_exposure [+ lit Glass_Tint glass, lit graph only]) * sat(S),  out.a = S   (premultiplied)
+# Everything except the lighting depends only on UV0, so it bakes into an emissive texture (C) and the
+# base texture's alpha (sat(S)); glTF BLEND then gives the same (lit + emissive) * a + dst * (1 - a).
+LENS_SGS = {'chr_lens_lit.shader_graph.import': ('_emmissive', '_scanlines', '_normalroughness', 'ScanlineScale'),
+            'chr_lens.shader_graph.import': ('_texture', '_texture_01', None, 'uniform_float')}
+def _u3(v, d):
+    return [float(v[k]) for k in 'xyz'] if isinstance(v, dict) and {'x', 'y', 'z'} <= set(v) else list(d)
+def lens_bake(mask_png, scan_png, nr_png, U, scale_key, size=1024):
+    """-> (base RGBA png, emissive png, normal png or None, orm png or None), cached next to the mask."""
+    import hashlib
+    from PIL import Image
+    cb, cl, cp = (_u3(U.get(k), (0, 0, 0)) for k in ('Color_Base', 'Color_Lines', 'Color_Projector'))
+    tint = _u3(U.get('Glass_Tint'), (0, 0, 0))
+    f = lambda k, d: float(U[k]) if isinstance(U.get(k), (int, float)) else d
+    ob, oe, ol, op = f('Opacity_Base', 0.15), f('Opacity_Edge', 0.5), f('Opacity_Lines', 1.5), f('Opacity_Projector', 0.5)
+    sc = f(scale_key, 1.0)
+    key = hashlib.sha1(json.dumps([cb, cl, cp, tint, ob, oe, ol, op, sc, os.path.basename(scan_png or ''), size]).encode()).hexdigest()[:10]
+    out_b, out_e = mask_png[:-4] + '.lens_%s_base.png' % key, mask_png[:-4] + '.lens_%s_emis.png' % key
+    out_n = (nr_png[:-4] + '.lens_n.png') if nr_png else None
+    out_o = (nr_png[:-4] + '.lens_orm.png') if nr_png else None
+    def lin(c): return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    def enc(c): c = np.clip(c, 0, 1); return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055)
+    def save(arr, path, mode):
+        tmp = path + '.%d.part' % os.getpid()
+        Image.fromarray(np.ascontiguousarray((np.clip(arr, 0, 1) * 255 + 0.5).astype(np.uint8)), mode).save(tmp, format='PNG', compress_level=6)
+        os.replace(tmp, path)
+    def bilinear(img, u, v):   # repeat-wrapped bilinear sample at texel-space coords
+        h, w = img.shape[:2]; x = u * w - 0.5; y = v * h - 0.5
+        x0 = np.floor(x).astype(int); y0 = np.floor(y).astype(int); fx = (x - x0)[..., None]; fy = (y - y0)[..., None]
+        g = lambda yy, xx: img[yy % h, xx % w]
+        return (g(y0, x0) * (1 - fx) * (1 - fy) + g(y0, x0 + 1) * fx * (1 - fy) + g(y0 + 1, x0) * (1 - fx) * fy + g(y0 + 1, x0 + 1) * fx * fy)
+    if not (os.path.exists(out_b) and os.path.exists(out_e)):
+        m = lin(np.asarray(Image.open(mask_png).convert('RGB')).astype(np.float64) / 255)   # sRGB texture: sampler linearises
+        v, u = np.mgrid[0:size, 0:size]; u = (u + 0.5) / size; v = (v + 0.5) / size
+        M = bilinear(m, u, v)
+        s = bilinear((np.asarray(Image.open(scan_png).convert('L')).astype(np.float64) / 255)[..., None], u * sc, v * sc)[..., 0] if scan_png else np.ones((size, size))
+        r, g_, b = M[..., 0], M[..., 1], M[..., 2]
+        t1 = (r * op)[..., None]; t2 = (b * ol)[..., None]
+        C = np.array(cb) * (1 - t1) + np.array(cp) * t1
+        C = C * (1 - t2) + np.array(cl) * t2
+        S = (g_ * oe + ob + b * ol) * s + r * op
+        base = np.concatenate([np.broadcast_to(enc(np.array(tint)), (size, size, 3)), np.clip(S, 0, 1)[..., None]], -1)
+        save(base, out_b, 'RGBA'); save(enc(C), out_e, 'RGB')
+    if nr_png and not (os.path.exists(out_n) and os.path.exists(out_o)):
+        a = np.asarray(Image.open(nr_png).convert('RGBA')).astype(np.float64) / 255
+        save(a[..., :3], out_n, 'RGB')
+        orm = np.stack([np.ones(a.shape[:2]), a[..., 3], np.zeros(a.shape[:2])], -1)   # AO 1, roughness = A, metal 0
+        save(orm, out_o, 'RGB')
+    return out_b, out_e, out_n, out_o
+
 _IMG_CACHE = {}
 def sample_png(png, uv):
     """Nearest-texel sample of an sRGB PNG at UVs (repeat), returned as linear RGB float32."""
@@ -147,11 +210,23 @@ def material_info(extracted, guid):
                 if sg:
                     info['shader_graph'] = sg
                     for k, v in SG_DEFAULTS.get(os.path.basename(sg), {}).items(): tex.setdefault(k, v)
+                ub = o.get('uniform_buffer_data') or {}
+                info['uniforms'] = {k: v for k, v in ub.items() if k != 'vtable'}
+                if sg:   # unset parameters fall back to the graph's compiled-in defaults (sg_defaults.py)
+                    sd = sg_default(extracted, sg)
+                    if sd:
+                        for k, v in sd['uniforms'].items(): info['uniforms'].setdefault(k, v)
+                        # default *textures* are only applied where the graph's use of them is known (LENS_SGS);
+                        # elsewhere they are recorded: most are black placeholders, others are scaled/masked by
+                        # graph logic we haven't ported (applying them blindly makes ~1000 materials glow)
+                        unbound = {k: v for k, v in sd['textures'].items() if k not in tex}
+                        if unbound:
+                            if os.path.basename(sg) in LENS_SGS: tex.update(unbound)
+                            else: info['default_textures'] = unbound
                 info['textures'] = tex
                 for k in ('render_type', 'cull_mode'):
                     if k in o: info[k] = o[k]
-                ub = o.get('uniform_buffer_data') or {}
-                info['uniforms'] = {k: v for k, v in ub.items() if k != 'vtable'}
+                ub = info['uniforms']
                 tint = ub.get('Glass_Tint') or ub.get('glass_tint')
                 if isinstance(tint, dict) and {'x', 'y', 'z'} <= set(tint): info['glass_tint'] = [tint['x'], tint['y'], tint['z']]
     return info
@@ -184,6 +259,63 @@ ROLE_NAMES = {   # glTF role -> binding names (lowercased, leading '_' stripped)
     'rmao': ['roughness_metal_ao', 'rmao', 'rmao_01', 'tile_texture_rmao', 'tiletexture_rmao', 'macro_rmao'],
     'emissive': ['emissive', 'unique_emissive', 'tiletexture_emissive'],
 }
+
+GENERIC = re.compile(r'^texture(_\d+)?$')
+SUFFIX_ROLES = {'a': 'base', 'bc': 'base', 'd': 'base', 'albedo': 'base', 'n': 'normal', 'normal': 'normal',
+                'rmao': 'rmao', 'e': 'emissive', 'emissive': 'emissive',
+                'orm': 'other', 'mask': 'other', 'spt': 'other', 'splat': 'other', 'rsag': 'other', 'h': 'other', 'height': 'other', 'ao': 'other'}
+
+PLACEHOLDER = re.compile(r'^(red|green|blue|black|white|grey|gray)$')
+NUMBERED = {'base': '(bc|basecolor_channel)', 'normal': '(n|basenormal_channel)', 'rmao': '(rmao|rmao_channel)'}
+
+def suffix_role(asset_path):
+    """'/data/.../x_rmao.png.import' -> 'rmao' (None when the suffix is unknown; 'other' = known non-PBR map:
+    also terrain blend masks (x_blend_a, x_blend_b) and engine placeholder fills (/data/game/textures/red.png))."""
+    if not asset_path: return None
+    stem = os.path.basename(asset_path).split('.')[0].lower()
+    if '_blend' in stem or PLACEHOLDER.match(stem): return 'other'
+    return SUFFIX_ROLES.get(stem.rsplit('_', 1)[-1]) if '_' in stem else None
+
+def pick_tex(tex, role):
+    """Exported PNG for a glTF role from a material's bindings {name (lowercased, no leading '_'): asset path}.
+    Generic binding names (_texture, _texture_01, ...) say nothing about the map, so the file suffix decides
+    (venom2_unique_blend binds _rmao as _texture and _a as _texture_01)."""
+    for n in ROLE_NAMES[role]:
+        if GENERIC.match(n) and suffix_role(tex.get(n)) not in (None, role): continue
+        png = tex_png(tex.get(n))
+        if png: return png
+    for n in sorted(tex):
+        if GENERIC.match(n) and suffix_role(tex[n]) == role:
+            png = tex_png(tex[n])
+            if png: return png
+    # layered (terrain blend) shaders: _BC_NN / _BaseColor_Channel_NN / _RMAO_NN ... -> the lowest layer present
+    pre = NUMBERED.get(role)
+    if pre:
+        for n in sorted((n for n in tex if re.match(r'^%s_\d+$' % pre, n)), key=lambda n: int(n.rsplit('_', 1)[1])):
+            png = tex_png(tex[n])
+            if png: return png
+
+def special_material(extras, tex, has_base):
+    """Shader-specific fixes shared with level_export.py -> dict (or None) with optional keys: base / normal (PNG),
+    factors (pbrMetallicRoughness values), no_base / no_orm (drop those maps), note (extras to record).
+      water shaders (water_far*: WaterColor_* uniforms): colour = WaterColor_Sediment (linear), roughness =
+        RoughnessMinimum, ocean normals; the game adds sky reflections + highlights (the viewer's environment)
+      splat terrain whose channel-01 albedo is compiled into the graph (katina_ground_plane, corneria grounds):
+        the albedo next to the channel-01 RMAO (x_rmao -> x_a)"""
+    u = extras.get('uniforms') or {}
+    wc = u.get('WaterColor_Sediment') or u.get('WaterColor_Near')
+    if isinstance(wc, dict):
+        return {'no_base': True, 'no_orm': True,
+                'normal': tex_png(tex.get('oceannormals')) or tex_png(tex.get('wavenormals')),
+                'factors': {'baseColorFactor': [float(wc.get(k, 0.0)) for k in 'xyz'] + [1.0], 'metallicFactor': 0.0,
+                            'roughnessFactor': float(u.get('RoughnessMinimum', 0.1) or 0.1)},
+                'note': {'water': 'baseColor = WaterColor_Sediment, roughness = RoughnessMinimum'}}
+    if not has_base and tex.get('rmao_channel_01'):
+        sib = tex['rmao_channel_01'].replace('_rmao.', '_a.')
+        png = tex_png(sib) if sib != tex['rmao_channel_01'] else None
+        if png: return {'base': png, 'note': {'inferred_base': sib}}
+    return None
+
 
 def tex_png(asset_path):
     """'/data/.../x.png.import' -> exported PNG path under TEXDIR (or None)."""
@@ -303,10 +435,26 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
                     mat['pbrMetallicRoughness'].update({'baseColorFactor': [float(x) for x in t] + [0.25], 'roughnessFactor': 0.05})
             elif any(k in rt for k in ('mask', 'cutout', 'alpha_test', 'clip')): mat['alphaMode'] = 'MASK'
             tex = {k.lower().lstrip('_'): v for k, v in (extras.get('textures') or {}).items()}
-            def pick(role):
-                for n in ROLE_NAMES[role]:
-                    png = tex_png(tex.get(n))
-                    if png: return png
+            lens = LENS_SGS.get(os.path.basename(extras.get('shader_graph') or ''))
+            if lens:
+                mk, sk, nk, scale_key = lens
+                mask = tex_png(tex.get(mk.lstrip('_'))); scan = tex_png(tex.get(sk.lstrip('_')))
+                nr = tex_png(tex.get(nk.lstrip('_'))) if nk else None
+                if mask:
+                    b, e, n, o = lens_bake(mask, scan, nr, extras.get('uniforms') or {}, scale_key)
+                    pbr = mat['pbrMetallicRoughness']
+                    mat['alphaMode'] = 'BLEND'; mat['doubleSided'] = True
+                    pbr.update({'baseColorFactor': [1, 1, 1, 1], 'baseTextureTmp': b, 'metallicFactor': 0.0,
+                                'roughnessFactor': 1.0 if o else 0.3})
+                    mat['emissiveTmp'] = e
+                    if n: mat['normalTmp'] = n
+                    if o: mat['ormTmp'] = o
+                    mat['_keep_factors'] = True
+                    extras['lens_bake'] = 'emissive = shader colour, alpha = saturate(strength) (see LENS_SGS)'
+                    mat['extras'] = extras
+                    g['materials'].append(mat); mat_index[slot] = len(g['materials']) - 1
+                    return mat_index[slot]
+            def pick(role): return pick_tex(tex, role)
             if os.path.basename(extras.get('shader_graph') or '') in FURCARD_SGS:
                 # cards: strand alpha atlas on UV0 (_VAHAlpha), fur colour atlas on UV1 (_BaseColor).
                 # glTF can't mix UV sets in one channel: colour is baked per vertex (COLOR_0), texture = strand cutout.
@@ -339,6 +487,15 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
                     try: mat['ormTmp'] = orm_png(png)
                     except Exception: pass
                 elif role == 'emissive': mat['emissiveTmp'] = png
+            sp = special_material(extras, tex, has_base=bool(mat['pbrMetallicRoughness'].get('baseTextureTmp')))
+            if sp:
+                pbr = mat['pbrMetallicRoughness']
+                if sp.get('no_base'): pbr.pop('baseTextureTmp', None)
+                if sp.get('no_orm'): mat.pop('ormTmp', None)
+                if sp.get('base'): pbr['baseTextureTmp'] = sp['base']
+                if sp.get('normal'): mat['normalTmp'] = sp['normal']
+                if sp.get('factors'): pbr.update(sp['factors']); mat['_keep_factors'] = True
+                extras.update(sp.get('note', {}))
             if slot in furshell:
                 mat['pbrMetallicRoughness']['baseTextureTmp'] = furshell[slot]['tex']
                 mat['doubleSided'] = True
@@ -422,6 +579,10 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
         prims = []
         for i, dc in enumerate(dcs):
             if lods[i] != lod: continue
+            mi0 = material(dc['material_slot_index'])
+            if mi0 is not None and (g['materials'][mi0].get('extras') or {}).get('render_type') == 'k_vrender_material_type_disabled':
+                stats['disabled'] = stats.get('disabled', 0) + 1   # engine never draws these (e.g. disabled.material_instance)
+                continue
             raw_path = '%s.%d.nvn_gen2.raw' % (stem, i)
             if not os.path.exists(raw_path): raise FileNotFoundError(raw_path)
             raw = open(raw_path, 'rb').read()
@@ -491,7 +652,9 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
         mn = {'name': '%s_lod%d' % (os.path.basename(stem), lod), 'mesh': len(g['meshes']) - 1}
         if skin is not None: mn['skin'] = skin
         g['nodes'][root].setdefault('children', []).append(G.node(**mn))
-    if not g['meshes']: return 'skip', 'no draw calls'
+    if not g['meshes']:
+        if stats.get('disabled'): return 'skip', 'only disabled materials (never drawn in-game)'
+        return 'skip', 'no draw calls'
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     img_index = {}
     def texref(png):
@@ -536,13 +699,15 @@ def job(args):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('extracted'); ap.add_argument('out')
-    ap.add_argument('--filter'); ap.add_argument('--lods', action='store_true', help='export every LOD as its own mesh')
+    ap.add_argument('--filter'); ap.add_argument('--list', help='file of output paths relative to out (e.g. data/.../x.fbx.glb): export only these')
+    ap.add_argument('--lods', action='store_true', help='export every LOD as its own mesh')
     ap.add_argument('-j', type=int, default=os.cpu_count() or 4); ap.add_argument('--force', action='store_true')
     ap.add_argument('--textures', help='texture_export.py output dir; materials then reference its PNGs')
     ap.add_argument('--no-fur', action='store_true', help="don't bake shell fur (needs --textures)")
     ap.add_argument('--fur-baked-colors', action='store_true',
                     help='bake fur-card colours into tinted textures (for viewers that ignore baseColorFactor)')
     a = ap.parse_args()
+    only = {l.strip() for l in open(a.list) if l.strip()} if a.list else None
     jobs = []
     for dp, dn, fn in os.walk(os.path.join(a.extracted, 'data')):
         for f in fn:
@@ -550,14 +715,18 @@ if __name__ == '__main__':
                 p = os.path.join(dp, f)
                 if a.filter and a.filter not in p: continue
                 rel = os.path.relpath(p, a.extracted)[:-len('.import')]
+                if only is not None and rel + '.glb' not in only: continue
                 jobs.append((p, os.path.join(a.out, rel + '.glb'), a.lods, a.force, a.extracted))
     jobs.sort()
     stats = {}; fails = []
     with ProcessPoolExecutor(a.j, initializer=init, initargs=(a.extracted, os.path.abspath(a.textures) if a.textures else None, not a.no_fur, not a.fur_baked_colors)) as ex:
-        for i, (st, msg) in enumerate(ex.map(job, jobs, chunksize=8), 1):
+        for i, ((st, msg), jb) in enumerate(zip(ex.map(job, jobs, chunksize=8), jobs), 1):
             stats[st] = stats.get(st, 0) + 1
             if st == 'fail': fails.append(msg)
-            if len(jobs) < 20 and st != 'skip': print(st, msg)
+            if st == 'skip' and msg.startswith('only disabled'):
+                stats['skip_disabled'] = stats.get('skip_disabled', 0) + 1
+                print('skip', os.path.relpath(jb[0], a.extracted), '-', msg)
+            elif len(jobs) < 20 and st != 'skip': print(st, msg)
             if i % 1000 == 0: print(i, len(jobs), stats, flush=True)
     print('done', stats)
     if fails:

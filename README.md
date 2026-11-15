@@ -4,9 +4,12 @@ Tools for extracting the contents of the game's asset pack (`romfs/data.zip`) an
 
 * **Models:** glTF 2.0 (`.glb`) with skeletons, skinning, morph targets, materials and textures.
 * **Animations:** glTF 2.0 (`.glb`), one per animation, each with the model it animates.
+* **Levels:** glTF 2.0 (`.glb`) scenes with every model placed as in the game.
 * **Textures:** PNG (Radiance `.hdr` for float formats).
 * **Soundtrack:** tagged FLAC with playlists.
 * **Voice lines:** tagged FLAC in 13 languages, named by speaker and line, with subtitle text.
+* **Fonts:** the original TTF/OTF files.
+* **Text:** every string in the game (menus, subtitles, tips) as CSV, one column per language.
 
 This repository contains no game data. You must supply your own legally obtained dump of the game. `tools/names.json` lists only the file paths inside the asset pack, recovered from hashes so that extracted files get their real names. It contains no assets, code or other content from the game.
 
@@ -24,7 +27,7 @@ All scripts live in `tools/`. Run them from this folder (the one containing `too
 * **For the soundtrack only:**
   * **[vgmstream](https://vgmstream.org)**: `vgmstream-cli` decodes the game's Wwise audio (Opus, Vorbis, PTADPCM). Prebuilt command-line releases for Windows, macOS and Linux are linked from <https://vgmstream.org> and published at <https://github.com/vgmstream/vgmstream/releases>. It can also be built from source: <https://github.com/vgmstream/vgmstream>. The examples below assume the binary is at `bin/vgmstream/vgmstream-cli`.
   * **[FFmpeg](https://ffmpeg.org)**: used for FLAC encoding. Install it with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`). It must be on `PATH`, or pass its location with `--ffmpeg`.
-* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations and 7 GB for audio.
+* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations, 4 GB for levels and 7 GB for audio.
 
 ## 1. Extract the asset pack
 
@@ -36,7 +39,7 @@ This decompresses every asset and names it from the recovered name table (`tools
 
 Every later step reads from `extracted/`.
 
-## 2. Models, textures and animations
+## 2. Models, textures, animations and levels
 
 ### 2.1 Build the GUID index
 
@@ -63,6 +66,14 @@ Options:
 | `-j N` | Number of parallel processes |
 | `--force` | Overwrite existing output |
 
+Decal textures packed into texture atlases (`*.atlas`) are exported separately:
+
+```
+.venv/bin/python -I tools/atlas_export.py extracted textures_out
+```
+
+Most atlas entries are copies of textures already exported above, so only the 42 that exist nowhere else are written, to `textures_out/<atlas path>/<name>.png`. 8 of them have no known source name and are named by their hash. `--all` writes every entry.
+
 ### 2.3 Export models
 
 ```
@@ -77,7 +88,7 @@ This writes 3,203 models to `models_out/<path>.glb`. Each model includes:
 * materials linked to the PNGs in `textures_out/`;
 * shell fur and fur cards, reproduced from the game's own fur shaders.
 
-The exporter also writes a few derived textures next to their sources in `textures_out/` (`*.orm.png`, `*.cutout.png`, `*.fur_*.png`). The `.glb` files reference textures by relative path, so keep `models_out/` and `textures_out/` side by side, or move them together.
+The exporter also writes a few derived textures next to their sources in `textures_out/` (`*.orm.png`, `*.cutout.png`, `*.fur_*.png`, and `*.lens_*.png` for the character lenses). The `.glb` files reference textures by relative path, so keep `models_out/` and `textures_out/` side by side, or move them together.
 
 Options:
 
@@ -85,6 +96,7 @@ Options:
 |---|---|
 | `--filter SUBSTR` | Only export paths containing `SUBSTR` |
 | `--lods` | Export every LOD as its own mesh |
+| `--list FILE` | Only export the output paths listed in `FILE` (relative to the output folder, e.g. `data/.../x.fbx.glb`) |
 | `--no-fur` | Leave shell-fur layers unbaked |
 | `--fur-baked-colors` | Bake fur-card colours into textures (for viewers that ignore material colour factors) |
 | `-j N` | Number of parallel processes |
@@ -120,6 +132,32 @@ Options:
 | `--dry-run` | Only match animations to models, write `_index.csv` and estimate the output size |
 | `--fps N` | Sample at `N` frames per second instead of each animation's own rate |
 | `--min-coverage F` | Skip animations whose best model has less than this fraction of their bones (default 0.5) |
+| `-j N` | Number of parallel processes |
+| `--force` | Overwrite existing output |
+
+### 2.5 Export levels
+
+```
+.venv/bin/python -I tools/level_export.py extracted models_out textures_out levels_out
+```
+
+This assembles the game's levels from the exported models: 219 scenes, 57,762 placed models, 3.6 GB, written to `levels_out/<path>.glb`. Run it after 2.3.
+
+* By default it exports every level the game loads directly (each has a `.level.package`), such as `environments/fichina/map_fichina.level`, the multiplayer maps, the briefing rooms and the cutscene sets. Levels that only list assets to preload (`*prewarm*`) are skipped.
+* Each placed model keeps its position, rotation and scale, and the file keeps the level's hierarchy of groups and prefabs, with the game's names. Materials follow the level's per-object overrides, so recoloured copies of a model get their own materials.
+* Each distinct model is stored once per file and reused for every placement, so large levels stay small: Fichina places 1,277 models in 4.8 MB.
+* 70 loadable levels contain no models and are only listed in `levels_out/_index.csv`: cutscene scripts (`*_cin.level`), whose characters and cameras come from cutscene timelines, and menus.
+* Only static placement is exported. Enemies, effects, lights and anything placed by scripts at runtime are not included, and objects the game hides until a script shows them are skipped.
+* Sky domes are very large (millions of units across). In Blender, raise **View → Clip End** in the sidebar (N) to see them, or delete the sky object to frame the playable area.
+* The files reference the textures in `textures_out/` by relative path, so keep `levels_out/` and `textures_out/` side by side.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `LEVEL ...` | Export only these levels, e.g. `/data/eclipse/environments/corneria/map_corneria.level` |
+| `--filter SUBSTR` | Export every `.level` whose path contains `SUBSTR`, including prefabs and props |
+| `--hidden` | Also place models the game starts hidden |
 | `-j N` | Number of parallel processes |
 | `--force` | Overwrite existing output |
 
@@ -203,3 +241,25 @@ The language folders are `english(us)`, `japanese(jp)`, `german(de)`, `french(fr
 * A handful of language-neutral lines go directly in `audio_out/vo/`.
 
 The options are the same as in 3.2.
+
+## 5. Fonts and text
+
+### 5.1 Fonts
+
+```
+.venv/bin/python -I tools/font_export.py extracted fonts_out
+```
+
+This writes the game's 20 fonts to `fonts_out/<path>.ttf` or `.otf`, unchanged from the originals. They include the UI fonts and the Japanese, Korean and Chinese fonts.
+
+### 5.2 Text
+
+```
+.venv/bin/python -I tools/text_export.py extracted text_out
+```
+
+This writes every string in the game's text files (`data/eclipse/locs/`): 3,720 entries covering menus, HUD, loading tips, unlocks and all dialogue.
+
+* `text_out/<file>.csv` for each of the 63 text files, and `text_out/_all.csv` with all of them plus a `file` column.
+* Columns: `id`, `type` (`translate`, `placeholder`, `draft` or `universal_text`), `speaker` (for voice lines), then the text in 14 languages: `en-us`, `en-gb`, `fr-fr`, `fr-ca`, `de-de`, `es-es`, `es-419`, `it-it`, `pt-br`, `nl-nl`, `ja-jp`, `ko-kr`, `zh-cn` and `zh-tw`.
+* The files are UTF-8 with a byte-order mark so that spreadsheet apps such as Excel and Numbers detect the encoding.
