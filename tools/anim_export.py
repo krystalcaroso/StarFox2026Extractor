@@ -244,8 +244,11 @@ def export_one(args):
     fps = fps_override or (1.0 / (a['time_step'] * a['oversampling']) if a['time_step'] and a['oversampling'] else 30)
     fps = float(round(fps)) if abs(fps - round(fps)) < 0.5 else fps
     dur = max(float(a['duration']), 0.0)
-    n = max(2, int(math.ceil(dur * fps - 1e-6)) + 1)
-    t = np.minimum(np.arange(n) / fps, dur)
+    span = max(dur, 1.0 / fps)        # key times must increase, even for a zero-length clip
+    n = max(2, int(math.ceil(span * fps - 1e-6)) + 1)
+    # stored as float32: a clip a hair longer than a whole number of frames would otherwise end on two equal keys
+    t = np.unique(np.minimum(np.arange(n) / fps, span).astype(np.float32)).astype(np.float64)
+    n = len(t)
     t_acc = None
     samplers, channels = [], []
 
@@ -306,10 +309,13 @@ def export_one(args):
     # every joint gets rotation/translation/scale channels: bones that stay at rest get a two-key constant. glTF
     # viewers don't need this, but converters to USD (macOS Preview / Quick Look) otherwise leave those bones at
     # their bind position in the skeleton's space, so their skin stays behind when the character moves.
+    # A clip in which nothing leaves the rest pose (e.g. *_stationary, *_closed, the 0-degree end of a turret's
+    # blend range) gets these constant tracks only, so it still plays as a clip of its own length.
+    still = not channels
     have = {(c['target']['node'], c['target']['path']) for c in channels}
     joints = sorted({j for s_ in g['skins'] for j in s_['joints']})
-    if channels and joints:
-        t2 = add_accessor(g, bin_, np.array([[0.0], [float(t[-1])]]), 'SCALAR', minmax=True)
+    if joints:
+        t2 = add_accessor(g, bin_, np.array([[0.0], [float(span)]]), 'SCALAR', minmax=True)
         for j in joints:
             nd = g['nodes'][j]
             for path, typ, rest in (('rotation', 'VEC4', nd.get('rotation', [0, 0, 0, 1])),
@@ -329,6 +335,7 @@ def export_one(args):
                                         'animation_model': '/' + model_rel, 'animation_fps': fps,
                                         'animation_duration': dur,
                                         'animation_recentered_by': [round(float(x), 4) for x in off]})
+    if still: sc['extras']['animation_still'] = True
     g['asset']['generator'] = 'SF anim_export.py'
     write_glb(out, g, bin_)
     return 'ok', (out, driven, len(channels), morphs, n)
@@ -338,6 +345,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('extracted'); ap.add_argument('models_out'); ap.add_argument('out')
     ap.add_argument('--filter', default=None)
+    ap.add_argument('--list', help='file of output paths relative to out (e.g. data/.../x.anim.fbx.glb): export only these')
     ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--fps', type=float, default=None, help='sample at this rate instead of the source rate')
@@ -349,6 +357,7 @@ def main():
     files = sorted(os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(a.extracted, 'data'))
                    for f in fn if f.endswith(SUFFIXES) and not f.startswith('._'))
     if a.filter: files = [f for f in files if a.filter in f]
+    only = {l.strip() for l in open(a.list) if l.strip()} if a.list else None
     print('animations', len(files), flush=True)
     models = model_index(a.models_out)
     print('skinned models', len(models), flush=True)
@@ -370,6 +379,7 @@ def main():
             key, mrel, mglb, cov, used = m
             rows.append([rel, mrel, os.path.relpath(out, a.out).replace(os.sep, '/'), round(cov, 3), ''])
             if os.path.exists(out) and not a.force: continue
+            if only is not None and os.path.relpath(out, a.out).replace(os.sep, '/') not in only: continue
             jobs.append((src, out, mglb, mrel, a.extracted, a.fps))
         print('to export', len(jobs), flush=True)
         if a.dry_run:
@@ -383,7 +393,7 @@ def main():
             if i % 250 == 0: print(i, len(jobs), stats, flush=True)
     print('done', stats)
     os.makedirs(a.out, exist_ok=True)
-    if not a.filter:
+    if not a.filter and not a.list:
         with open(os.path.join(a.out, '_index.csv'), 'w', newline='', encoding='utf-8') as fh:
             w = csv.writer(fh)
             w.writerow(['animation', 'model', 'glb', 'bone_coverage', 'note'])

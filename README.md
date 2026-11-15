@@ -6,6 +6,7 @@ Tools for extracting the contents of the game's asset pack (`romfs/data.zip`) an
 * **Animations:** glTF 2.0 (`.glb`), one per animation, each with the model it animates.
 * **Levels:** glTF 2.0 (`.glb`) scenes with every model placed as in the game.
 * **Textures:** PNG (Radiance `.hdr` for float formats).
+* **Lighting:** the baked reflection probes as 360° HDR images.
 * **Soundtrack:** tagged FLAC with playlists.
 * **Voice lines:** tagged FLAC in 13 languages, named by speaker and line, with subtitle text.
 * **Fonts:** the original TTF/OTF files.
@@ -27,7 +28,7 @@ All scripts live in `tools/`. Run them from this folder (the one containing `too
 * **For the soundtrack only:**
   * **[vgmstream](https://vgmstream.org)**: `vgmstream-cli` decodes the game's Wwise audio (Opus, Vorbis, PTADPCM). Prebuilt command-line releases for Windows, macOS and Linux are linked from <https://vgmstream.org> and published at <https://github.com/vgmstream/vgmstream/releases>. It can also be built from source: <https://github.com/vgmstream/vgmstream>. The examples below assume the binary is at `bin/vgmstream/vgmstream-cli`.
   * **[FFmpeg](https://ffmpeg.org)**: used for FLAC encoding. Install it with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`). It must be on `PATH`, or pass its location with `--ffmpeg`.
-* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations, 4 GB for levels and 7 GB for audio.
+* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations, 4 GB for levels, 1.4 GB for lighting maps and 7 GB for audio.
 
 ## 1. Extract the asset pack
 
@@ -39,7 +40,7 @@ This decompresses every asset and names it from the recovered name table (`tools
 
 Every later step reads from `extracted/`.
 
-## 2. Models, textures, animations and levels
+## 2. Models, textures, animations, levels and lighting
 
 ### 2.1 Build the GUID index
 
@@ -115,12 +116,13 @@ They need extra packages: `.venv/bin/pip install pygltflib matplotlib`.
 .venv/bin/python -I tools/anim_export.py extracted models_out anims_out
 ```
 
-This exports 6,499 skeletal animations to `anims_out/<path>.glb`. Run it after 2.3: each file is a copy of the matching model from `models_out/` (mesh, skeleton, materials and textures) with the animation added, so it plays directly in a viewer.
+This exports 6,483 skeletal animations to `anims_out/<path>.glb`. Run it after 2.3: each file is a copy of the matching model from `models_out/` (mesh, skeleton, materials and textures) with the animation added, so it plays directly in a viewer.
 
 * The game doesn't record which model an animation belongs to, so each is matched by bone names. Many models share a skeleton (for example `fox`, `fox_comms` and `fox_cinematics`), so ties go to the model whose name best fits the animation's path, e.g. radio-comms animations to `fox_comms`. The match and how many of the animation's bones the model has are listed in `anims_out/_index.csv`.
 * Bones are sampled at the animation's frame rate (30 or 60 fps). Facial blendshape animation is included as morph target weights.
 * Every clip is moved so the character starts at the origin. Many cinematic clips are authored in scene space, hundreds of units away. The skeleton's root is shifted horizontally so the character's hips start at the origin, and vertically so its feet start where they are in the model's rest pose; the motion within the clip is unchanged. The shift is stored as `animation_recentered_by` in the scene's extras, so the original placement can be restored.
-* 70 animation files are skipped and listed in `_index.csv`: 54 facial poses that contain no motion, and 16 reference animations from the 3DS game (`3ds_reference/`) that have no matching model.
+* 38 clips hold the model still in its rest pose for their whole length, for example `*_stationary`, `*_closed` and the 0° end of a turret's turning range, which the game blends with other poses. They're exported as still animations of their real length and marked `animation_still` in the scene's extras.
+* 86 animation files are skipped and listed in `_index.csv`: 54 facial poses that contain no animation data, 16 reference animations from the 3DS game (`3ds_reference/`) that have no matching model, and 16 Andross and Spyborg voice clips. Those drive an invisible helper rig with the speech signal the game uses to pulse the bosses as they talk, not a visible model.
 * The files reference the textures in `textures_out/` by relative path, so keep `anims_out/`, `models_out/` and `textures_out/` side by side.
 * View them in Blender (File → Import → glTF 2.0) using Material Preview shading. macOS Preview/Quick Look draws stray pieces of fur away from the body on some animated characters (e.g. Fox); this is a bug in Preview's renderer, as the same files play correctly in Blender.
 
@@ -129,6 +131,7 @@ Options:
 | Option | Effect |
 |---|---|
 | `--filter SUBSTR` | Only export paths containing `SUBSTR` |
+| `--list FILE` | Only export the output paths listed in `FILE` (relative to the output folder, e.g. `data/.../x.anim.fbx.glb`) |
 | `--dry-run` | Only match animations to models, write `_index.csv` and estimate the output size |
 | `--fps N` | Sample at `N` frames per second instead of each animation's own rate |
 | `--min-coverage F` | Skip animations whose best model has less than this fraction of their bones (default 0.5) |
@@ -159,6 +162,29 @@ Options:
 | `--filter SUBSTR` | Export every `.level` whose path contains `SUBSTR`, including prefabs and props |
 | `--hidden` | Also place models the game starts hidden |
 | `-j N` | Number of parallel processes |
+| `--force` | Overwrite existing output |
+
+### 2.6 Export lighting maps
+
+```
+.venv/bin/python -I tools/ibl_export.py extracted ibl_out
+```
+
+This writes the game's 173 baked reflection probes as equirectangular HDR images (2048 × 1024, Radiance `.hdr`), to `ibl_out/<path>.hdr`. Each probe is a 360° view captured inside a level, cockpit or briefing room, used in-game for reflections and ambient light.
+
+* In Blender, use one as **World → Color → Environment Texture**. The images use Blender's layout and the engine's axes (the same axes the level files import with), so a probe lines up with its level without rotating it.
+* The probes are named by GUID in folders named after the level they belong to, for example `environments/macbeth/map_macbeth.level.cubemaps/`. `ibl_out/_index.csv` lists each probe's folder, its exposure value and its ambient-light colours.
+* Brightness is relative: an open sky is about 1. Multiply by the probe's `rgbm_exposure` in `_index.csv` for the game's absolute scale.
+* One probe is entirely black in the game data and is only listed in `_index.csv`.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `--width N` | Image width (default 2048; height is half) |
+| `--mips` | Also write the blurred versions the game uses for rough surfaces, as `<name>.roughNNN.hdr` (roughness 0.12 to 1.12) |
+| `--raw` | Also write the decoded source layout, `<name>.octa.hdr`: the upper hemisphere on the left, the lower on the right |
+| `--filter SUBSTR` | Only export paths containing `SUBSTR` |
 | `--force` | Overwrite existing output |
 
 ## 3. Soundtrack
@@ -263,3 +289,25 @@ This writes every string in the game's text files (`data/eclipse/locs/`): 3,720 
 * `text_out/<file>.csv` for each of the 63 text files, and `text_out/_all.csv` with all of them plus a `file` column.
 * Columns: `id`, `type` (`translate`, `placeholder`, `draft` or `universal_text`), `speaker` (for voice lines), then the text in 14 languages: `en-us`, `en-gb`, `fr-fr`, `fr-ca`, `de-de`, `es-es`, `es-419`, `it-it`, `pt-br`, `nl-nl`, `ja-jp`, `ko-kr`, `zh-cn` and `zh-tw`.
 * The files are UTF-8 with a byte-order mark so that spreadsheet apps such as Excel and Numbers detect the encoding.
+
+## 6. Check the exports
+
+```
+.venv/bin/python -I tools/check_outputs.py
+```
+
+This checks every file in the output folders (`models_out`, `anims_out`, `levels_out`, `textures_out`, `ibl_out`, `audio_out`, `fonts_out`, `text_out`) and writes the problems it finds to `work/check_outputs.csv`, with a summary per folder. It finishes in about a minute.
+
+* glTF files: the file structure and sizes, that every internal reference points at something that exists, that each texture file a model uses is present, skins, animations, and the node tree.
+* Images, audio, fonts and text: each file is complete and readable, and every playlist entry exists.
+* Index files: every output listed in `anims_out/_index.csv`, `levels_out/_index.csv`, `audio_plan.csv` and each voice-line `_lines.csv` exists.
+* Errors are broken or missing files. Warnings are things that may be intended, such as materials without textures (glass, flat colours) or animation clips in which nothing moves.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `--deep` | Also decode every image and audio file and check the glTF data for invalid numbers and out-of-range indices (about 10 minutes on 8 cores) |
+| `--only A,B` | Only check these output folders |
+| `--report PATH` | Write the report here instead of `work/check_outputs.csv` |
+| `-j N` | Number of parallel processes |

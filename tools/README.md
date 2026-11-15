@@ -36,6 +36,7 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * `resolve.py` / `fastfnv.py`: hashing.
 * `extract.py`: extractor.
 * `sg_defaults.py`: a shader graph's compiled-in default uniforms and textures (used by `model_export.py`).
+* `check_outputs.py`: checks every exported file (see the end of this file).
 
 ## Audio (Wwise 2024-era, bank v154)
 * `wwise.py`: bank parser (DIDX/DATA embedded media, HIRC objects).
@@ -52,10 +53,10 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * Bank copies of streamed sounds are only prefetch heads, so `audio_map.py` drops them (5,252) and keeps the full streamed file.
 * Music tracks (HIRC type 11, v154): `u32 numSources` at offset 0, followed by 14-byte source entries.
 * Requires `vgmstream-cli` (passed with `--vgmstream`) and FFmpeg; see the top-level `README.md` for where to get them.
-* Output: `audio_out/` holds 28,655 FLACs (7.0 GB); `audio_out/_index.csv` maps each file to its source ID, events and banks.
+* Output: `audio_out/` holds 28,655 FLACs (7.0 GB); `audio_plan.csv` (written by `audio_map.py`) maps each file to its source ID, events and banks.
 * Music linking happens in two passes:
   * A strict child-list walk decides names and folders (27,670 sources).
-  * A second pass follows music-container references outside the child list (transition rules, decision-tree playlists). It only labels sources the strict walk can't reach: 65 music tracks, marked `link=transition` in `_index.csv`.
+  * A second pass follows music-container references outside the child list (transition rules, decision-tree playlists). It only labels sources the strict walk can't reach: 65 music tracks, marked `link=transition` in `audio_plan.csv`.
 * Re-running after `audio_map.py` changes: `audio_convert.py ... --prune`. Only new paths are converted, then any `.flac` the plan no longer lists is deleted.
 
 ## Music sequencing (`music_order.py extracted audio_plan.csv audio_out`)
@@ -177,6 +178,9 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * Frame rate = 1 / (time step × oversampling): 30 fps for most, 60 for some.
 * Blendshape animation: `blendshape_tracks` maps morph target names to Granny vector tracks (1-D curves, weights 0–1). They are written as glTF morph weights on every mesh with those target names.
 * Matching to models: by bone names, then tie-breaks (see `anim_export.py`). Cinematic clips also contain the scene's group nodes above the skeleton (`VEHICLES > Vipers_Grp > viper12 > root`); tracks that are pure identity are ignored for matching. Tracks the model has no bone for are not exported. Across all exported clips: 6,392 lose nothing; 102 lose a fixed offset on a group node (e.g. a fish's place in its school), so the model plays at its own origin; 5 lose real motion (the Spyborg arm nodes in `l_arm_spyborg_head`, `r_arm_spyborg_head` and `r_arm_spyborg_out`, and eyelid bones missing from the matched model in `mission_01_granga_shot_02_fox_cin` and `mission_01_granga_defeat_shot_02c_falco_cin`). Copies of the model glb get the animation added; texture URIs are re-relativised. Scale/shear keeps only the scale diagonal, since glTF has no shear.
+* Key times are sampled at the clip's rate and stored as float32; a key that rounds onto the previous one is dropped (a clip a hair longer than a whole number of frames would otherwise end on two equal keys, which glTF forbids).
+* Clips in which no bone leaves the bind pose (38) get only the constant channels below, so they still play for their own length; scene extras `animation_still: true`.
+* `boss_*_voice_*.anim` (16) animate only `amplitude_joint` / `frequency_joint`, the speech signal on `boss_spyborg_voice.fbx`, a helper rig whose only material is `disabled.material_instance`. model_export skips never-drawn models, so these clips have no model and are listed as unmatched.
 * Every joint of the skin gets rotation, translation and scale channels. Bones that never leave the bind pose get a two-key constant, so no joint falls back to its node default in viewers that treat unanimated joints differently.
 * Recentering: horizontal offset = frame-0 position of the lowest common ancestor of all skinned joints (the pelvis for characters, the root for props); vertical offset = how far the lowest skinned joint sits above or below its bind-pose height at frame 0. The offset is removed from the top-level node's translation channel (`T -= R·S·offset`, in that node's parent space) and written to scene extras as `animation_recentered_by`.
 * macOS Preview converts glb to USD through Apple's copy of Adobe's USD-Fileformat-Plugins. `usdcat file.glb -o out.usda` reproduces that conversion, and the resulting UsdSkel data evaluates correctly; the stray fur Preview shows on Fox comes from its renderer. Splitting the meshes by vertex count, by joint count, or into one skeleton per mesh didn't remove the strays.
@@ -208,6 +212,16 @@ Files with no recovered name go to `extracted/_unnamed/<key>.<guessed ext>`.
 * Prefabs: `prefab.vscript` components instance another `.level` (`level` GUID) under the entity. `prefab_overrides` [{component: {guid, path_hash, debug_description}, field_name, value_storage}] patch fields of components inside the prefab. Values: `bool_value` (omitted = false), `int_value`, `float_value`, `vec3f_value` / `vec4f_value` (omitted axes = 0), `handle` (a GUID for `k_vm_type_ref`; omitted = none), `list_handle`. Overrides are matched by component GUID; outer prefabs win over inner ones. `path_hash` (which nested instance is meant) is ignored, so an override on one of two copies of the same nested prefab applies to both.
 * Of 3,975 levels, 1,895 are used as prefabs by others. The 370 with a `.level.package` are the ones the game loads directly; minus the preload lists, 289 remain, 219 of them with models. No placed model is missing from `models_out`.
 * Output: one glb per level; each distinct source glb's buffers, meshes and materials are copied once, and every placement copies its node tree (and skin, re-pointed at the copied joints). Engine space is Z-up with a single Y-up root node.
+
+## Reflection probes (`ibl_export.py extracted ibl_out`)
+* `*.ibl.import` is a `_vrender_stored_probe_t`: `texture` (BC7 unorm 2D array, linear layout like the atlases, 2 layers × 10 mips, 512²), `rgbm_exposure`, and `diffuse_coefficients` (6 RGB values: an ambient cube for +X, −X, +Y, −Y, +Z, −Z).
+* Mapping (`ibl/cube_to_octahedral.comp` writes it, `main.frag` reads it): each layer is a hemisphere in a 45°-rotated hemi-octahedral square, layer 0 = +Z (up), layer 1 = −Z, horizon on the border pixels (texel i at i / (size − 1)). For a direction with s = |X| + |Y| + |Z|: x = 0.5 + (X − Y)/2s for Z ≥ 0, 0.5 + (Y − X)/2s for Z < 0; y = 0.5 + (X + Y)/2s. The axis order comes from the `TEX.LL ARRAY_2D` operands in `main.frag` ({layer, x}, {y, lod}), and was checked against the sun light direction of `env_corneria.level` (the probe's sun is within 13° of it; the mirrored mapping would put it on the opposite side).
+* Mip m is prefiltered for roughness m/8 (`lod = roughness × 8`).
+* Decode: c = rgb × a, radiance = c / (1 − max(c)) × scale, an inverse Reinhard on the largest channel. Fitting each probe's cosine-weighted radiance against its own ambient cube gives scale ≈ 1.1 × `rgbm_exposure` (median over 173 probes). The images are written without the scale.
+* Output: equirectangular in Blender's convention (u = −atan2(y, x)/2π + 0.5, row 0 = +Z), engine axes.
+
+## Output check (`check_outputs.py`)
+* Structural checks by default, decode-level checks with `--deep`; see the script's docstring for the full list. Untextured materials (glass, flat colours) are reported as warnings. `--deep` also verifies that animation key times strictly increase.
 
 ## Texture atlases (`atlas_export.py extracted textures_out`)
 * `_vrender_atlas_t`: `texture` is a BC7 2D-array `_vrender_texture_t` stored linearly (`layout` 0, layer i at `i * slice_bytes`), plus parallel `keys` / `areas` vectors. `areas[i]` = {atlas_x, atlas_y, atlas_layer, width, height}.
