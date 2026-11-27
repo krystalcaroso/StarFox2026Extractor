@@ -4,7 +4,7 @@
 Walks the output folders and writes one CSV row per problem (path, kind, severity, check, detail), then prints a
 summary. Severity: error = broken file or missing output; warn = suspicious but possibly intended.
 
-  glb   (models_out, anims_out, levels_out): GLB header and chunk sizes; every index (buffer views, accessors,
+  glb   (models_out, anims_out, levels_out, cinematics_out): GLB header and chunk sizes; every index (buffer views, accessors,
         meshes, materials, textures, images, samplers, nodes, skins, animations) points at something that exists;
         accessors fit inside their buffer views and views inside the buffer; node tree has no cycles or shared
         children; skins have one inverse bind matrix per joint; animation samplers have matching key counts;
@@ -17,8 +17,8 @@ summary. Severity: error = broken file or missing output; warn = suspicious but 
   flac  (audio_out): signature and STREAMINFO (sample rate, sample count); --deep decodes them with ffmpeg.
   ttf / otf (fonts_out): font signature.     csv (text_out etc.): parses, constant column count.
   m3u   (audio_out/_playlists): every entry resolves to a file.
-  index files: anims_out/_index.csv, levels_out/_index.csv, audio_plan.csv and each audio_out/vo/*/_lines.csv:
-        every output they list exists.
+  index files: anims_out/_index.csv, levels_out/_index.csv, cinematics_out/_index.csv (glb and sidecar .json),
+        audio_plan.csv and each audio_out/vo/*/_lines.csv: every output they list exists.
 
 usage: python -I tools/check_outputs.py [root] [--only models_out,anims_out,...] [--deep] [-j N]
                                         [--report work/check_outputs.csv]
@@ -30,7 +30,7 @@ from concurrent.futures import ProcessPoolExecutor
 from urllib.parse import unquote
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FOLDERS = ('models_out', 'anims_out', 'levels_out', 'textures_out', 'ibl_out', 'audio_out', 'fonts_out', 'text_out')
+FOLDERS = ('models_out', 'anims_out', 'levels_out', 'cinematics_out', 'textures_out', 'ibl_out', 'audio_out', 'fonts_out', 'text_out')
 COMP = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
 NCOMP = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT2': 4, 'MAT3': 9, 'MAT4': 16}
 NP_DTYPE = {5120: 'i1', 5121: 'u1', 5122: '<i2', 5123: '<u2', 5125: '<u4', 5126: '<f4'}
@@ -311,6 +311,11 @@ def index_checks(root, folders):
             if not r.get('note'): need(os.path.join(root, 'levels_out'), r['level'].lstrip('/') + '.glb', 'levels_out/_index.csv', 'glb')
             if r.get('missing') not in (None, '', '0'):
                 P.append((r['level'], 'level', 'warn', 'missing_models', '%s placed models have no glb: %s' % (r['missing'], r.get('missing_models', ''))))
+    if 'cinematics_out' in folders and os.path.exists(os.path.join(root, 'cinematics_out', '_index.csv')):
+        c = os.path.join(root, 'cinematics_out')
+        for r in rows(os.path.join(c, '_index.csv')):
+            if r.get('glb') and not r.get('note'):
+                need(c, r['glb'], 'cinematics_out/_index.csv', 'glb'); need(c, r['glb'][:-4] + '.json', 'cinematics_out/_index.csv', 'json')
     if 'audio_out' in folders:
         a = os.path.join(root, 'audio_out')
         plan = os.path.join(root, 'audio_plan.csv')     # audio_map.py output: the list audio_convert.py works from

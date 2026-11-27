@@ -70,7 +70,12 @@ def params(extracted, extras):
 def _load(png, size=None, resample=None):
     from PIL import Image
     im = Image.open(png).convert('RGBA')
-    if size and im.size != (size, size): im = im.resize((size, size), resample or Image.BILINEAR)
+    if size and im.size != (size, size):
+        # colour and alpha resized separately: PIL resamples RGBA premultiplied, which turns the colour black wherever
+        # alpha is 0 (character albedo maps whose alpha is an unused mask = 0 -> black fur, e.g. Katt)
+        rs = resample or Image.BILINEAR
+        rgb = im.convert('RGB').resize((size, size), rs); al = im.getchannel('A').resize((size, size), rs)
+        im = Image.merge('RGBA', (*rgb.split(), al))
     return np.asarray(im).astype(np.float32) / 255
 
 def sample(png, uv, cache={}):

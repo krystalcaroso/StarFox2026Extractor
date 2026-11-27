@@ -100,14 +100,26 @@ def ov_value(vs):
 
 # ---- level traversal ------------------------------------------------------------------------------------------------
 class Node:
-    __slots__ = ('name', 'M', 'children', 'model', 'meta')
+    __slots__ = ('name', 'M', 'children', 'model', 'meta', 'guid')
     def __init__(self, name, M):
-        self.name = name; self.M = M; self.children = []; self.model = None; self.meta = None
+        self.name = name; self.M = M; self.children = []; self.model = None; self.meta = None; self.guid = None
 
 def comp_fields(c, ovs):
     o = ovs.get(c.get('$guid'))
     if not o: return c
     c = dict(c); c.update(o); return c
+
+def uniform_overrides(c):
+    """A model component's per-placement material uniform overrides -> {slot: {uniform: value}}: parallel lists
+    material_uniform_override_slot_names / _names / _values ({flt} / {vec2} / {vec3} / {vec4} / {int} / {bool}).
+    E.g. Ending B Part 3's parked fighters: Emissive_Scale 20 / 100, or 0 (engines and lights off)."""
+    sl, nm, vs = (c.get('material_uniform_override_' + k) or [] for k in ('slot_names', 'names', 'values'))
+    out = {}
+    for s_, n_, v in zip(sl, nm, vs):
+        if not (isinstance(s_, str) and isinstance(n_, str) and isinstance(v, dict) and v): continue
+        x = next(iter(v.values()))
+        out.setdefault(s_, {})[n_] = x
+    return out
 
 def build_entity(e, ovs, stack, stats, hidden):
     if e.get('disabled'): return None
@@ -115,6 +127,7 @@ def build_entity(e, ovs, stack, stats, hidden):
     tr = next((c for c in comps if c.get('vtable') == TRANSFORM), {})
     M = trs(vec(tr.get('position'), 'xyz', 0.0), quat(tr.get('rotation')), vec(tr.get('scale'), 'xyz', 1.0))
     node = Node(e.get('name') or 'entity', M)
+    node.guid = e.get('guid')    # cinematics destroy / show level entities by guid (cinematic_export env_destroys)
     for c in comps:
         if c.get('_model'):
             if c.get('visible') is False and not hidden: stats['hidden'] += 1; continue
@@ -130,7 +143,7 @@ def build_entity(e, ovs, stack, stats, hidden):
             P = trs(vec(c.get('pivot_position'), 'xyz', 0.0), quat(c.get('pivot_rotation')),
                     vec(c.get('pivot_scale'), 'xyz', 1.0))
             m = Node(c.get('component_name') or os.path.basename(ma[0])[:-len('.model')], P)
-            m.model = glb; m.meta = {'model_asset': ma[0], 'materials': mats}
+            m.model = glb; m.meta = {'model_asset': ma[0], 'materials': mats, 'uniform_overrides': uniform_overrides(c)}
             node.children.append(m); stats['placed'] += 1
         elif G.get(c.get('vtable')) == PREFAB and not c.get('hide'):
             lp = G.get(c.get('level')) if c.get('level') else None
@@ -153,7 +166,8 @@ def build_level(path, ovs, stack, stats, hidden):
     j = level_json(path)
     if not j: stats['missing_levels'].add(path); return []
     out = []
-    for o in j.get('segments', [{}])[0].get('exported_objects', []):
+    # entities usually sit in segment 0; a few levels (mp_map_sector_x, ...) put an embedded script type there first
+    for o in [o for sg in j.get('segments') or [{}] for o in sg.get('exported_objects', [])]:
         for e in o.get('entities') or []:
             n = build_entity(e, ovs, stack, stats, hidden)
             if n: out.append(n)
@@ -243,6 +257,28 @@ class Out:
             for d in (m, m.get('pbrMetallicRoughness', {})):
                 if k in d and d[k].get('index') is None: del d[k]
 
+    def material_variant(self, mat_index, ov):
+        """A copy of output material mat_index with a placement's material_uniform_override values (ov {name: value})
+        applied: Emissive_Scale / Emissive_Color recompute the emissive factor (main shaders: Emissive_Color x
+        Emissive_Scale); every override is kept in extras.uniform_overrides."""
+        key = (mat_index, json.dumps(ov, sort_keys=True))
+        if not hasattr(self, '_variants'): self._variants = {}
+        if key in self._variants: return self._variants[key]
+        m = json.loads(json.dumps(self.g['materials'][mat_index])); ex = m.setdefault('extras', {})
+        u = dict(ex.get('uniforms') or {}); old_s = u.get('Emissive_Scale'); u.update(ov)
+        if 'Emissive_Scale' in ov or 'Emissive_Color' in ov:
+            ef = m.get('emissiveFactor')
+            ns = float(u['Emissive_Scale']) if isinstance(u.get('Emissive_Scale'), (int, float)) else 1.0
+            if 'Emissive_Color' in ov or not ef or not isinstance(old_s, (int, float)) or abs(old_s) < 1e-9:
+                ec = u.get('Emissive_Color') if isinstance(u.get('Emissive_Color'), dict) else {}
+                ef = [float(ec.get(c, 1.0 if ef else 0.0)) * ns for c in 'xyz']
+            else: ef = [float(x) * ns / float(old_s) for x in ef]
+            if any(abs(x) > 1e-9 for x in ef) and 'emissiveTexture' in m: m['emissiveFactor'] = ef
+            else: m.pop('emissiveFactor', None); m.pop('emissiveTexture', None)
+        ex['uniforms'] = u; ex['uniform_overrides'] = ov
+        self.g['materials'].append(m); self._variants[key] = len(self.g['materials']) - 1
+        return self._variants[key]
+
     def material_for(self, mguid):
         """glTF material built from a material GUID (plain PBR path of model_export)."""
         if mguid in self.mat_built: return self.mat_built[mguid]
@@ -257,7 +293,7 @@ class Out:
         tex = {k.lower().lstrip('_'): v for k, v in (ex.get('textures') or {}).items()}
         def pick(role): return ME.pick_tex(tex, role)
         smp = {'magFilter': 9729, 'minFilter': 9987, 'wrapS': 10497, 'wrapT': 10497}
-        p = pick('base')
+        p = pick('base'); base_png = p
         if p:
             mat['pbrMetallicRoughness']['baseColorTexture'] = {'index': self.texture(os.path.abspath(p), smp)}
             mat['pbrMetallicRoughness']['baseColorFactor'] = [1, 1, 1, 1]
@@ -285,16 +321,26 @@ class Out:
                 pbr['baseColorTexture'] = {'index': self.texture(os.path.abspath(sp['base']), smp)}; pbr['baseColorFactor'] = [1, 1, 1, 1]
             if sp.get('normal'): mat['normalTexture'] = {'index': self.texture(os.path.abspath(sp['normal']), smp)}
             if sp.get('factors'): pbr.update(sp['factors'])
+            if sp.get('base_factor'): pbr['baseColorFactor'] = sp['base_factor']
+            if sp.get('base_clamp') and base_png and not sp.get('base'):          # clamp-to-edge sampler
+                pbr['baseColorTexture'] = {'index': self.texture(os.path.abspath(base_png), dict(smp, wrapS=33071, wrapT=33071))}
+            if sp.get('base_xf') and 'baseColorTexture' in pbr:      # KHR_texture_transform on the colour map
+                pbr['baseColorTexture'] = dict(pbr['baseColorTexture'], extensions={'KHR_texture_transform': sp['base_xf']})
+                if 'KHR_texture_transform' not in self.g.setdefault('extensionsUsed', []): self.g['extensionsUsed'].append('KHR_texture_transform')
             ex = dict(ex, **sp.get('note', {}))
+        pbr = mat['pbrMetallicRoughness']
+        if mat.get('alphaMode') == 'BLEND' and 'baseColorTexture' not in pbr:   # glass: its colour and opacity
+            pbr['baseColorFactor'] = ME.glass_factor(ex.get('uniforms'), pbr['baseColorFactor'])
         mat['extras'] = ex
         self.g['materials'].append(mat)
         self.mat_built[mguid] = len(self.g['materials']) - 1
         return self.mat_built[mguid]
 
-    def mesh(self, info, mi, mats):
-        """Output mesh index for source mesh mi with the instance's material GUIDs applied."""
-        me = info['meshes'][mi]
-        swap = {}
+    def mesh(self, info, mi, mats, uov=None):
+        """Output mesh index for source mesh mi with the instance's material GUIDs and uniform overrides
+        (uov {slot: {uniform: value}}) applied."""
+        me = info['meshes'][mi]; uov = uov or {}
+        swap = {}; ovs = {}
         for p in me['primitives']:
             if 'material' not in p: continue
             m = self.g['materials'][p['material']]
@@ -302,30 +348,54 @@ class Out:
             if 'card_of' in ex or 'shell_of' in ex: continue           # fur variants keep their material
             want = mats.get(m.get('name'))
             if want and want != ex.get('material_guid'): swap[p['material']] = want
-        key = (mi, tuple(sorted(swap.items())))
+            ov = dict(uov.get('') or {}, **(uov.get(m.get('name')) or {}))       # slot '' = every slot
+            if ov: ovs[p['material']] = json.dumps(ov, sort_keys=True)
+        key = (mi, tuple(sorted(swap.items())), tuple(sorted(ovs.items())))
         if key not in info['mesh_idx']:
             me2 = json.loads(json.dumps(me))
             for p in me2['primitives']:
-                if p.get('material') in swap: p['material'] = self.material_for(swap[p['material']])
-            self.g['meshes'].append(me2)
-            info['mesh_idx'][key] = len(self.g['meshes']) - 1
+                src = p.get('material')
+                if src in swap: p['material'] = self.material_for(swap[src])
+                if src in ovs: p['material'] = self.material_variant(p['material'], json.loads(ovs[src]))
+            # shadow-only materials (shadow_caster proxies) are never drawn visibly in-game: leave them out
+            me2['primitives'] = [p for p in me2['primitives'] if not self.shadow_only(p.get('material'))]
+            if me2['primitives']:
+                self.g['meshes'].append(me2)
+                info['mesh_idx'][key] = len(self.g['meshes']) - 1
+            else: info['mesh_idx'][key] = None
         return info['mesh_idx'][key]
 
-    def instance(self, glb, mats):
+    def shadow_only(self, mat_index):
+        if mat_index is None: return False
+        ex = self.g['materials'][mat_index].get('extras') or {}
+        sc = ex.get('shadow_casting')
+        if sc is None and ex.get('material_guid'):
+            if not hasattr(self, '_sc'): self._sc = {}
+            g = ex['material_guid']
+            if g not in self._sc:
+                import model_export as ME
+                try: self._sc[g] = ME.material_info(EXT[0], g).get('shadow_casting')
+                except Exception: self._sc[g] = None
+            sc = self._sc[g]
+        return sc == 'k_vrender_shadow_casting_only'
+
+    def instance(self, glb, mats, uov=None):
         """Copy the model's node tree (below its Y-up root) and skins; returns the new child node indices."""
         info = self.source(glb); g = info['g']
         nodes = g['nodes']; nmap = {}
         def copy(i):
             n = nodes[i]; m = {k: v for k, v in n.items() if k not in ('children', 'mesh', 'skin')}
             self.g['nodes'].append(m); j = len(self.g['nodes']) - 1; nmap[i] = j
-            if 'mesh' in n: m['mesh'] = self.mesh(info, n['mesh'], mats)
+            if 'mesh' in n:
+                mi = self.mesh(info, n['mesh'], mats, uov)
+                if mi is not None: m['mesh'] = mi
             kids = [copy(c) for c in n.get('children', [])]
             if kids: m['children'] = kids
             return j
         tops = [copy(c) for c in nodes[info['root']].get('children', [])]
         skin_map = {}
         for i, n in enumerate(nodes):
-            if 'skin' in n and i in nmap:
+            if 'skin' in n and i in nmap and 'mesh' in self.g['nodes'][nmap[i]]:   # (mesh may be dropped: shadow-only)
                 s = n['skin']
                 if s not in skin_map:
                     sk = dict(g['skins'][s]); sk['joints'] = [nmap[j] for j in sk['joints']]
@@ -342,8 +412,9 @@ class Out:
         self.g['nodes'].append(node); idx = len(self.g['nodes']) - 1
         kids = []
         if n.model:
-            kids += self.instance(n.model, n.meta['materials'])
+            kids += self.instance(n.model, n.meta['materials'], n.meta.get('uniform_overrides'))
             node['extras'] = {'model_asset': n.meta['model_asset']}
+        if getattr(n, 'guid', None): node.setdefault('extras', {})['entity_guid'] = n.guid
         kids += [self.emit(c) for c in n.children]
         if kids: self.g['nodes'][idx]['children'] = kids
         return idx

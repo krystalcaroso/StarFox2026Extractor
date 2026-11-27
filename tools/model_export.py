@@ -122,6 +122,20 @@ def strand_cutout_png(vah_png):
         Image.fromarray(o, 'RGBA').save(tmp, format='PNG', compress_level=6); os.replace(tmp, out)
     return out
 
+def masked_png(color_png, mask_png, opacity=1.0):
+    """Colour texture + separate greyscale opacity mask -> RGBA (alpha = mask x opacity), cached next to the colour."""
+    out = color_png[:-4] + '.%s_masked.png' % os.path.basename(mask_png)[:-4]
+    if opacity != 1.0: out = out[:-4] + '_o%03d.png' % round(opacity * 100)
+    if not os.path.exists(out) or os.path.getmtime(out) < max(os.path.getmtime(color_png), os.path.getmtime(mask_png)):
+        from PIL import Image
+        c = Image.open(color_png).convert('RGB'); m = Image.open(mask_png).convert('L')
+        if m.size != c.size: m = m.resize(c.size, Image.BILINEAR)
+        a = np.asarray(m).astype(np.float32) * float(opacity)
+        o = np.dstack([np.asarray(c), np.clip(a + 0.5, 0, 255).astype(np.uint8)])
+        tmp = out + '.%d.part' % os.getpid()
+        Image.fromarray(o, 'RGBA').save(tmp, format='PNG', compress_level=6); os.replace(tmp, out)
+    return out
+
 _SGD = {}
 def sg_default(extracted, sg_path):
     """Compiled-in default uniforms / texture bindings of a shader graph (cached; see sg_defaults.py)."""
@@ -137,6 +151,11 @@ def sg_default(extracted, sg_path):
 #   out.rgb = (C * emissive_exposure [+ lit Glass_Tint glass, lit graph only]) * sat(S),  out.a = S   (premultiplied)
 # Everything except the lighting depends only on UV0, so it bakes into an emissive texture (C) and the
 # base texture's alpha (sat(S)); glTF BLEND then gives the same (lit + emissive) * a + dst * (1 - a).
+# shader graphs whose default textures are verified (by disassembling the shader) to be plain maps: binding -> role name
+DEFAULT_TEX_SGS = {'venom_star.shader_graph.import': {'_texture0': '_Albedo'},
+                   # pilot squad torsos: textures compiled into the graph; colours composited by squadron_bake()
+                   'chr_squadron.shader_graph.import': {'_albedo': '_albedo', '_normals': '_normals', '_rmao': '_rmao',
+                                                        '_sqad': '_sqad'}}   # (texture ^ Contrast * intensity, hue/sat)
 LENS_SGS = {'chr_lens_lit.shader_graph.import': ('_emmissive', '_scanlines', '_normalroughness', 'ScanlineScale'),
             'chr_lens.shader_graph.import': ('_texture', '_texture_01', None, 'uniform_float')}
 def _u3(v, d):
@@ -222,9 +241,15 @@ def material_info(extracted, guid):
                         unbound = {k: v for k, v in sd['textures'].items() if k not in tex}
                         if unbound:
                             if os.path.basename(sg) in LENS_SGS: tex.update(unbound)
+                            elif os.path.basename(sg) in DEFAULT_TEX_SGS:
+                                for k, role in DEFAULT_TEX_SGS[os.path.basename(sg)].items():
+                                    if k in unbound: tex.setdefault(role, unbound.pop(k))
+                                if unbound: info['default_textures'] = unbound
                             else: info['default_textures'] = unbound
+                for k, role in DEFAULT_TEX_SGS.get(os.path.basename(sg or ''), {}).items():   # generic binding names
+                    if k in tex: tex.setdefault(role, tex.pop(k))                                 # with a known role
                 info['textures'] = tex
-                for k in ('render_type', 'cull_mode'):
+                for k in ('render_type', 'cull_mode', 'shadow_casting'):   # shadow_casting 'only': never drawn visibly
                     if k in o: info[k] = o[k]
                 ub = info['uniforms']
                 tint = ub.get('Glass_Tint') or ub.get('glass_tint')
@@ -295,14 +320,73 @@ def pick_tex(tex, role):
             png = tex_png(tex[n])
             if png: return png
 
+def squadron_bake(alb_png, sq_png, u):
+    """chr_squadron fragment shader (nvdisasm 0x0660-0x0ad0), baked into the albedo; mask = _sqad RGBA:
+    s = sat((mask.b - mask.r) * [Rank >= 1]); col = lerp(Squad_Color, Squad_Shoulder, s)
+    m = s + (Rank >= 3 ? 0 : Rank >= 2 ? mask.r : Rank >= 1 ? mask.a : mask.b)
+    albedo' = albedo * lerp(1, col, m) * lerp(1, Metal_Badge_Color, mask.g)    (cached next to the albedo)"""
+    import hashlib
+    from PIL import Image
+    def v3(k, d): x = u.get(k) or {}; return np.array([float(x.get(c, d)) for c in 'xyz']) if isinstance(x, dict) else np.full(3, d)
+    rank = float(u.get('Rank_Select') or 0.0)
+    sc, sh, bd = v3('Squad_Color', 0.0), v3('Squad_Shoulder', 0.0), v3('Metal_Badge_Color', 0.0)
+    key = hashlib.md5(repr((rank, sc.round(5).tolist(), sh.round(5).tolist(), bd.round(5).tolist())).encode()).hexdigest()[:10]
+    out = alb_png[:-4] + '_sq_%s.png' % key
+    if os.path.exists(out): return out
+    a = np.asarray(Image.open(alb_png).convert('RGBA')).astype(np.float32) / 255.0
+    q = np.asarray(Image.open(sq_png).convert('RGBA').resize((a.shape[1], a.shape[0]))).astype(np.float32) / 255.0
+    lin = lambda x: np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    srgb = lambda x: np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.maximum(x, 0), 1 / 2.4) - 0.055)
+    s_ = np.clip((q[..., 2] - q[..., 0]) * (rank >= 1), 0, 1)[..., None]
+    col = sc + (sh - sc) * s_
+    rm = (0.0 if rank >= 3 else q[..., 0] if rank >= 2 else q[..., 3] if rank >= 1 else q[..., 2])
+    m = s_ + np.asarray(rm, np.float32)[..., None] if np.ndim(rm) else s_
+    rgb = lin(a[..., :3]) * (1 + (col - 1) * m) * (1 + (bd - 1) * q[..., 1:2])
+    a[..., :3] = srgb(np.clip(rgb, 0, 1))
+    Image.fromarray((a * 255 + 0.5).astype(np.uint8)).save(out)
+    return out
+
+
 def special_material(extras, tex, has_base):
     """Shader-specific fixes shared with level_export.py -> dict (or None) with optional keys: base / normal (PNG),
     factors (pbrMetallicRoughness values), no_base / no_orm (drop those maps), note (extras to record).
       water shaders (water_far*: WaterColor_* uniforms): colour = WaterColor_Sediment (linear), roughness =
         RoughnessMinimum, ocean normals; the game adds sky reflections + highlights (the viewer's environment)
       splat terrain whose channel-01 albedo is compiled into the graph (katina_ground_plane, corneria grounds):
-        the albedo next to the channel-01 RMAO (x_rmao -> x_a)"""
+        the albedo next to the channel-01 RMAO (x_rmao -> x_a)
+      cloud cards with a separate opacity mask (cloudcard, cloudcard_cheap, cloudcard_02: _Diffuse RGB + _Mask
+        greyscale): the mask x the `opacity` uniform baked into the colour texture's alpha (the other cloudcard
+        graphs bind one RGBA texture)"""
     u = extras.get('uniforms') or {}
+    sg = os.path.basename(extras.get('shader_graph') or '')
+    if sg.startswith('main') and ('MainValue' in u or 'color' in u):
+        # main*.shader_graph (nvdisasm of main: 0x08e0-0x0a90): albedo = texture x color.rgb x MainValue, alpha x color.w;
+        # omitted colour components keep their default 1
+        col = u.get('color') if isinstance(u.get('color'), dict) else {}
+        mv = u.get('MainValue'); mv = 1.0 if not isinstance(mv, (int, float)) else float(mv)
+        f = [float(col.get(c, 1.0)) * mv for c in 'xyz'] + [float(col.get('w', 1.0))]
+        # emissive = texture x Emissive_Color x Emissive_Scale (0x0940-0x09f0)
+        ec = u.get('Emissive_Color') if isinstance(u.get('Emissive_Color'), dict) else {}
+        es = u.get('Emissive_Scale'); es = 1.0 if not isinstance(es, (int, float)) else float(es)
+        ef = [float(ec.get(c, 0.0)) * es for c in 'xyz']
+        out = {'note': {'main_albedo_scale': 'color.rgb x MainValue', 'main_emissive': 'Emissive_Color x Emissive_Scale'},
+               'emissive_factor': ef}
+        if any(abs(x - 1.0) > 1e-4 for x in f): out['base_factor'] = f
+        return out
+    if sg == 'chr_squadron.shader_graph.import':
+        alb = tex_png(tex.get('albedo')); sq = tex_png(tex.get('sqad'))
+        if alb and sq: return {'base': squadron_bake(alb, sq, u), 'note': {'squadron_bake': 'albedo x squad/rank/badge colours'}}
+    if sg == 'venom_star.shader_graph.import':
+        # (from the disassembled shader) uv = (uv - (0.65, 0.55)) * tile + (0.65, 0.55); colour * intensity; the
+        # texture's alpha is a soft disc that the tile scale fits inside the low-poly planet mesh
+        t = u.get('tile') or {}; tx, ty = float(t.get('x', 1.0)), float(t.get('y', 1.0))
+        k = u.get('intensity'); k = float(k) if isinstance(k, (int, float)) else 1.0
+        return {'factors': {'baseColorFactor': [k, k, k, 1.0]}, 'base_clamp': True,   # clamped sampler: the scaled UVs
+                'base_xf': {'scale': [tx, ty], 'offset': [0.65 * (1 - tx), 0.55 * (1 - ty)]}}   # run past 0..1
+    if 'cloudcard' in sg and tex.get('mask') and tex.get('diffuse'):
+        d, m = tex_png(tex['diffuse']), tex_png(tex['mask'])
+        op = u.get('opacity'); op = float(op) if isinstance(op, (int, float)) else 1.0
+        if d and m: return {'base': masked_png(d, m, op), 'note': {'alpha_from_mask': tex['mask']}}
     wc = u.get('WaterColor_Sediment') or u.get('WaterColor_Near')
     if isinstance(wc, dict):
         return {'no_base': True, 'no_orm': True,
@@ -387,7 +471,27 @@ def decode_drawcall(m, dc, raw):
         out['morphs'][bs['model_blendshape_index']] = t
     return out
 
-def export(imp_path, out_path, all_lods=False, extracted=None):
+def glass_factor(uniforms, current):
+    """baseColorFactor for a blended material without a colour texture (windshields, windows, visors): the shader's own
+    colour and opacity uniforms, else the current colour, mostly clear."""
+    u = uniforms or {}
+    col = next((u[k] for k in ('albedo', 'color', 'Color', 'tint') if isinstance(u.get(k), dict)), None)
+    op = next((u[k] for k in ('opacity', 'Opacity', 'alpha') if isinstance(u.get(k), (int, float))), None)
+    rgb = [float(col.get(k, 0.0)) for k in 'xyz'] if col else list(current[:3])
+    return rgb + [min(1.0, max(0.05, float(op))) if op is not None else min(current[3], 0.25)]
+
+
+def cinematic_lod(lods, dcs):
+    """The LOD level holding a cinematic version, or None. A few models (every Arwing, the Great Fox parts) store a far
+    more detailed mesh at their top LOD level (opening canopy, glass, seat, dash...), which the engine switches to in
+    cinematics (force_lod_cinematic); LOD 0 is the gameplay mesh."""
+    verts = {}
+    for i, dc in enumerate(dcs): verts[lods[i]] = verts.get(lods[i], 0) + dc['vertex_count']
+    top, low = max(verts), min(verts)
+    return top if top != low and verts[top] > 1.5 * verts[low] else None
+
+
+def export(imp_path, out_path, all_lods=False, extracted=None, pick=None):
     img, dec, res = vbin.decode_file(imp_path)
     models = [r['value'] for r in res if r['value'] and r['value'].get('$type') == '_vrender_model_t']
     if not models: return 'skip', 'not a render model'
@@ -495,6 +599,10 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
                 if sp.get('base'): pbr['baseTextureTmp'] = sp['base']
                 if sp.get('normal'): mat['normalTmp'] = sp['normal']
                 if sp.get('factors'): pbr.update(sp['factors']); mat['_keep_factors'] = True
+                if sp.get('base_factor'): pbr['baseColorFactor'] = sp['base_factor']; mat['_keep_base'] = True   # tint only
+                if sp.get('emissive_factor') is not None: mat['_emissive_factor'] = sp['emissive_factor']
+                if sp.get('base_xf'): mat['_base_xf'] = sp['base_xf']
+                if sp.get('base_clamp'): mat['_base_clamp'] = True
                 extras.update(sp.get('note', {}))
             if slot in furshell:
                 mat['pbrMetallicRoughness']['baseTextureTmp'] = furshell[slot]['tex']
@@ -572,7 +680,7 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
                            'inverseBindMatrices': G.acc(ibm, 'MAT4', target=None),
                            'skeleton': jn[[i for i, bo in enumerate(bones) if bo['parent'] < 0][0]]}]
             skin = 0
-    wanted = sorted(set(lods)) if all_lods else [min(lods)]
+    wanted = [pick] if pick is not None else sorted(set(lods)) if all_lods else [min(lods)]
     shape_names = [b['name'] for b in (m.get('blendshapes') or [])]
     stats = {'draw_calls': 0, 'verts': 0, 'tris': 0}
     for lod in wanted:
@@ -668,9 +776,20 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
         pbr = mat['pbrMetallicRoughness']
         b = pbr.pop('baseTextureTmp', None)
         keep = mat.pop('_keep_factors', False)   # card colours / shell AO / no-metal set deliberately
+        keepb = mat.pop('_keep_base', False)     # shader tint (main*.shader_graph color x MainValue)
+        xf = mat.pop('_base_xf', None); clamp = mat.pop('_base_clamp', False)
         if b:
             pbr['baseColorTexture'] = texref(b)
-            if not keep: pbr['baseColorFactor'] = [1, 1, 1, 1]
+            if clamp:                             # same image, clamp-to-edge sampler
+                g.setdefault('samplers', []).append({'magFilter': 9729, 'minFilter': 9987, 'wrapS': 33071, 'wrapT': 33071})
+                g['textures'].append({'source': g['textures'][pbr['baseColorTexture']['index']]['source'], 'sampler': len(g['samplers']) - 1})
+                pbr['baseColorTexture'] = {'index': len(g['textures']) - 1}
+            if xf:
+                pbr['baseColorTexture']['extensions'] = {'KHR_texture_transform': xf}
+                if 'KHR_texture_transform' not in g.setdefault('extensionsUsed', []): g['extensionsUsed'].append('KHR_texture_transform')
+            if not keep and not keepb: pbr['baseColorFactor'] = [1, 1, 1, 1]
+        elif mat.get('alphaMode') == 'BLEND' and not keep:
+            pbr['baseColorFactor'] = glass_factor((mat.get('extras') or {}).get('uniforms'), pbr['baseColorFactor'])
         n = mat.pop('normalTmp', None)
         if n: mat['normalTexture'] = texref(n)
         o = mat.pop('ormTmp', None)
@@ -679,8 +798,13 @@ def export(imp_path, out_path, all_lods=False, extracted=None):
             if not keep: pbr['metallicFactor'] = 1
             mat['occlusionTexture'] = texref(o)
         e = mat.pop('emissiveTmp', None)
-        if e: mat['emissiveTexture'] = texref(e); mat['emissiveFactor'] = [1, 1, 1]
+        ef = mat.pop('_emissive_factor', None)
+        if e: mat['emissiveTexture'] = texref(e); mat['emissiveFactor'] = [float(x) for x in ef] if ef is not None else [1, 1, 1]
     G.write(out_path)
+    cin = cinematic_lod(lods, dcs) if pick is None and not all_lods else None
+    if cin is not None:                       # also <name>.cin.glb: the cinematic version (cinematic_export.py uses it)
+        export(imp_path, out_path[:-len('.glb')] + '.cin.glb', extracted=extracted, pick=cin)
+        stats['cinematic_lod'] = cin
     return 'ok', '%s bones=%s %s' % (out_path, len(bones) if bones else 0, stats)
 
 def init(ext, texdir=None, fur=True, fur_factors=True):

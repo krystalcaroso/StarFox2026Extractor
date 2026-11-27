@@ -7,6 +7,7 @@ Tools for extracting the contents of the game's asset pack (`romfs/data.zip`) an
 * **Levels:** glTF 2.0 (`.glb`) scenes with every model placed as in the game.
 * **Textures:** PNG (Radiance `.hdr` for float formats).
 * **Lighting:** the baked reflection probes as 360° HDR images.
+* **Cinematics:** the cutscenes as animated glTF scenes with the game's cameras, plus their subtitles and sound cues, and a script that sets them up in Blender.
 * **Soundtrack:** tagged FLAC with playlists.
 * **Voice lines:** tagged FLAC in 13 languages, named by speaker and line, with subtitle text.
 * **Fonts:** the original TTF/OTF files.
@@ -28,7 +29,7 @@ All scripts live in `tools/`. Run them from this folder (the one containing `too
 * **For the soundtrack only:**
   * **[vgmstream](https://vgmstream.org)**: `vgmstream-cli` decodes the game's Wwise audio (Opus, Vorbis, PTADPCM). Prebuilt command-line releases for Windows, macOS and Linux are linked from <https://vgmstream.org> and published at <https://github.com/vgmstream/vgmstream/releases>. It can also be built from source: <https://github.com/vgmstream/vgmstream>. The examples below assume the binary is at `bin/vgmstream/vgmstream-cli`.
   * **[FFmpeg](https://ffmpeg.org)**: used for FLAC encoding. Install it with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`). It must be on `PATH`, or pass its location with `--ffmpeg`.
-* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations, 4 GB for levels, 1.4 GB for lighting maps and 7 GB for audio.
+* **Disk space:** roughly 46 GB for the extracted files, 22 GB for textures, 2 GB for models, 33 GB for animations, 4 GB for levels, 1.4 GB for lighting maps, 7.5 GB for cinematics and 7 GB for audio.
 
 ## 1. Extract the asset pack
 
@@ -40,7 +41,7 @@ This decompresses every asset and names it from the recovered name table (`tools
 
 Every later step reads from `extracted/`.
 
-## 2. Models, textures, animations, levels and lighting
+## 2. Models, textures, animations, levels, lighting and cinematics
 
 ### 2.1 Build the GUID index
 
@@ -89,6 +90,8 @@ This writes 3,203 models to `models_out/<path>.glb`. Each model includes:
 * materials linked to the PNGs in `textures_out/`;
 * shell fur and fur cards, reproduced from the game's own fur shaders.
 
+A few models (every Arwing, the Great Fox parts) keep a much more detailed version for cutscenes in a separate LOD level, with an opening canopy, glass, seat and dashboard. The game switches to it in cinematics. For these the exporter also writes `<name>.cin.glb` next to the normal file, and the cinematic export (2.7) uses it.
+
 The exporter also writes a few derived textures next to their sources in `textures_out/` (`*.orm.png`, `*.cutout.png`, `*.fur_*.png`, and `*.lens_*.png` for the character lenses). The `.glb` files reference textures by relative path, so keep `models_out/` and `textures_out/` side by side, or move them together.
 
 Options:
@@ -102,13 +105,6 @@ Options:
 | `--fur-baked-colors` | Bake fur-card colours into textures (for viewers that ignore material colour factors) |
 | `-j N` | Number of parallel processes |
 | `--force` | Overwrite existing output |
-
-Optional checking tools:
-
-* `tools/render_glb.py model.glb out.png`: a small software renderer.
-* `tools/preview_tex.py model.glb out.png`: a quick point-sampled preview.
-
-They need extra packages: `.venv/bin/pip install pygltflib matplotlib`.
 
 ### 2.4 Export animations
 
@@ -185,6 +181,41 @@ Options:
 | `--mips` | Also write the blurred versions the game uses for rough surfaces, as `<name>.roughNNN.hdr` (roughness 0.12 to 1.12) |
 | `--raw` | Also write the decoded source layout, `<name>.octa.hdr`: the upper hemisphere on the left, the lower on the right |
 | `--filter SUBSTR` | Only export paths containing `SUBSTR` |
+| `--force` | Overwrite existing output |
+
+### 2.7 Export cinematics
+
+```
+.venv/bin/python -I tools/cinematic_export.py extracted models_out textures_out cinematics_out
+```
+
+This rebuilds the game's real-time cutscenes as animated glTF scenes: 135 scenes from the 98 story cinematics (81 minutes), and the 98 multiplayer camera sequences (15 minutes). Run it after 2.3 and 2.5. Each scene is written to `cinematics_out/<cinematic path>/<cinematic>__<scene>.glb` with a sidecar `.json` of the same name.
+
+* Each file holds the scene's set, every character, ship and prop the cinematic drives, and the cinematic camera. One animation covers the whole scene: characters' body and facial animation, moving objects, the camera's moves and field of view, and hard cuts between shots.
+* Objects appear and disappear as they do in the game (scaled to zero while hidden, the usual glTF stand-in for visibility).
+* The sidecar lists the shots, the subtitles (speaker and text in all 14 languages, plus the voice-line file in `audio_out` for each language), sound effect cues with their files in `audio_out`, and where the game switches to half frame rate. It also holds:
+  * `music`: the music the game starts with the cinematic, found from its music trigger (a cue with a negative time started in an earlier scene and is still playing);
+  * `gain_db`: the game's static mix level of every referenced audio file (sound, music or voice volume plus its bus chain), in dB;
+  * `screen_fade`: the full-screen fade-to-black opacity over time;
+  * `destroy`: entities that cinematic script events destroy (for example a building that collapses), with the time they disappear, including those destroyed in earlier scenes of the same cinematic;
+  * `branches`: the game-state values used when the cinematic branches (see `--set` below).
+* Lights: the stage's spot, point, area and sun lights are exported as `KHR_lights_punctual` lights. Intensity, colour (including colour temperature), range and cone angles are converted from the game's units and animated where the cinematic animates them (through `KHR_animation_pointer`). Light extras keep the game's shadow and volumetric-fog settings.
+* Post-processing settings: the scene's extras hold `post`, the stage's fog, bloom, ambient occlusion, colour grading, presentation, shadow, depth of field and camera settings as the game stores them, and `post_keys`, the per-shot changes the cinematic makes to them. `probes` lists the stage's baked reflection probes (files in `ibl_out`, see 2.6). These are data for a renderer; the glTF itself has no post-processing.
+* Socket entities (pilots in a cockpit, engine effects) are re-parented under the bone they follow, so they move with the animated model.
+* The multiplayer sequences are cameras over a multiplayer map. Their files hold only the camera; the sidecar names the map's file in `levels_out`. Mission cinematics set inside a mission map name it the same way (`map_glb`, with `map_xform` placing it).
+* Branching cinematics: tracks, clips and scenes can depend on game state (`falco_is_alive`, `great_fox_is_damaged`, ...). The game plays only the matching branch, so the exporter does too. By default it exports the best outcome (everyone alive, nothing damaged or low on health, objectives met); use `--set` for others.
+* Not included: particle effects and on-screen UI. About a fifth of the sound cues have no file: most are mixer commands (mute, fade, filter), events that the game's sound banks don't contain, or changes of music state, which the game's interactive music system turns into music.
+* The files reference the textures in `textures_out/` by relative path, so keep `cinematics_out/` and `textures_out/` side by side.
+
+Options:
+
+| Option | Effect |
+|---|---|
+| `CINEMATIC ...` | Export only these, e.g. `/data/eclipse/cinematics/mission_01/mission_01_intro/game_assets/cinematics/corneria_intro.cinematic` |
+| `--filter SUBSTR` | Only export cinematics whose path contains `SUBSTR` |
+| `--fps N` | Animation sample rate (default 30) |
+| `--set VAR=VALUE` | Game state for branching cinematics, e.g. `--set falco_is_alive=false`; repeatable. Values: `true` / `false`, integers, or text |
+| `-j N` | Number of parallel processes |
 | `--force` | Overwrite existing output |
 
 ## 3. Soundtrack
@@ -296,11 +327,11 @@ This writes every string in the game's text files (`data/eclipse/locs/`): 3,720 
 .venv/bin/python -I tools/check_outputs.py
 ```
 
-This checks every file in the output folders (`models_out`, `anims_out`, `levels_out`, `textures_out`, `ibl_out`, `audio_out`, `fonts_out`, `text_out`) and writes the problems it finds to `work/check_outputs.csv`, with a summary per folder. It finishes in about a minute.
+This checks every file in the output folders (`models_out`, `anims_out`, `levels_out`, `cinematics_out`, `textures_out`, `ibl_out`, `audio_out`, `fonts_out`, `text_out`) and writes the problems it finds to `work/check_outputs.csv`, with a summary per folder. It finishes in about a minute.
 
 * glTF files: the file structure and sizes, that every internal reference points at something that exists, that each texture file a model uses is present, skins, animations, and the node tree.
 * Images, audio, fonts and text: each file is complete and readable, and every playlist entry exists.
-* Index files: every output listed in `anims_out/_index.csv`, `levels_out/_index.csv`, `audio_plan.csv` and each voice-line `_lines.csv` exists.
+* Index files: every output listed in `anims_out/_index.csv`, `levels_out/_index.csv`, `cinematics_out/_index.csv`, `audio_plan.csv` and each voice-line `_lines.csv` exists.
 * Errors are broken or missing files. Warnings are things that may be intended, such as materials without textures (glass, flat colours) or animation clips in which nothing moves.
 
 Options:
