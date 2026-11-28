@@ -13,17 +13,22 @@ from wwise import Bank, fnv1_32
 
 ext, stage, plan_path = sys.argv[1:4]
 root = os.path.join(ext, 'data/eclipse/audio/eclipse/generatedsoundbanks/switch2')
+if not os.path.isdir(root):   # other veclipse games, e.g. Mario Kart Live: Home Circuit (data/car/audio/car/GeneratedSoundBanks/Switch)
+    _c = sorted(glob.glob(os.path.join(ext, 'data', '*', 'audio', '*', '[Gg]enerated[Ss]ound[Bb]anks', '*')))
+    root = next((c for c in _c if glob.glob(os.path.join(c, '*.bnk'))), root)
 here = os.path.dirname(os.path.abspath(__file__))
 
 # ---- load banks ---------------------------------------------------------
 objs = {}                      # id -> (type, payload, bankname)  (global, first seen)
 bank_objs = {}                 # bankname -> {id: (type, payload, bankname)}
 bank_events = defaultdict(set) # bankname -> event ids
+bank_version = [None]          # Wwise bank version (154 Star Fox, 140 Home Circuit)
 embedded = {}                  # source id -> (bankname, bytes)
 for f in sorted(glob.glob(os.path.join(root, '**/*.bnk'), recursive=True)):
     rel = os.path.relpath(f, root)
     bname = rel[:-4]           # e.g. 'arwing' or 'english(us)/vo'
     b = Bank(open(f, 'rb').read())
+    bank_version[0] = bank_version[0] or b.version
     bank_objs[bname] = {oid: (t, p, bname) for oid, (t, p) in b.objects.items()}
     for oid, (t, p) in b.objects.items():
         objs.setdefault(oid, (t, p, bname))
@@ -34,9 +39,16 @@ for f in sorted(glob.glob(os.path.join(root, '**/*.bnk'), recursive=True)):
 # ---- names --------------------------------------------------------------
 names = {}
 wproj = os.path.join(ext, 'data/eclipse/audio/eclipse/eclipse.wproj.import')
-cands = set(m.group().decode() for m in re.finditer(rb'[A-Za-z0-9_]{3,}', open(wproj, 'rb').read()))
-extra = os.path.join(here, 'wwise_names.txt')
-if os.path.exists(extra): cands |= set(open(extra).read().split())
+if not os.path.exists(wproj):   # other games: their own Wwise project (Home Circuit: data/car/audio/car/car.wproj.import)
+    wproj = next(iter(sorted(glob.glob(os.path.join(ext, 'data', '*', 'audio', '*', '*.wproj.import')))), wproj)
+cands = set(m.group().decode() for m in re.finditer(rb'[A-Za-z0-9_]{3,}', open(wproj, 'rb').read())) if os.path.exists(wproj) else set()
+# extra name candidates: wwise_names.txt (Star Fox), plus a per-game file for other games, so their names can't
+# rename Star Fox objects through a hash collision (Home Circuit: wwise_names_mklhc.txt, from strings in its data)
+GAME_NAMES = {'car': 'wwise_names_mklhc.txt'}
+game = os.path.relpath(root, os.path.join(ext, 'data')).split(os.sep)[0]
+for n in ['wwise_names.txt'] + ([GAME_NAMES[game]] if game in GAME_NAMES else []):
+    extra = os.path.join(here, n)
+    if os.path.exists(extra): cands |= set(open(extra).read().split())
 for c in cands:
     for p in ('', 'play_', 'stop_'):
         h = fnv1_32(p + c)
@@ -73,6 +85,20 @@ def line_for(evs, lang):
 # ---- graph walk ---------------------------------------------------------
 LOCAL = {}
 def get(oid): return LOCAL.get(oid) or objs.get(oid)
+
+# Older banks (v140, Home Circuit): child lists from each object's parent pointer. The `children` heuristic below
+# (last "count + known ids" run) picks a one-item switch-group list in their switch containers. Star Fox (v154) keeps it.
+KIDS = None
+if bank_version[0] != 154:
+    KIDS = defaultdict(set)
+    for _o, (_t, _p, _b) in objs.items():
+        _par = Bank.parent_v140(_t, _p)
+        if _par and _par in objs and struct.pack('<I', _o) in objs[_par][1]: KIDS[_par].add(_o)
+    _segs = [(_o, _p) for _o, (_t, _p, _b) in objs.items() if _t == 10]
+    for _o, (_t, _p, _b) in objs.items():          # music tracks: their segment lists them, they point back to it
+        if _t == 11:
+            for _s, _sp in _segs:
+                if struct.pack('<I', _s) in _p and struct.pack('<I', _o) in _sp: KIDS[_s].add(_o)
 def children(payload):
     best = []; L = len(payload)
     for p in range(0, L - 4):
@@ -89,11 +115,11 @@ def sources_of(oid, seen, broad):
     t, p, _ = o
     if t == 2: return {Bank.sound_source(p)['source']}
     if t == 11:
-        try: return set(Bank.music_track_sources(p))
+        try: return set(Bank.music_track_sources(p, bank_version[0] if bank_version[0] != 154 else None))
         except struct.error: return set()
     if t in (5, 6, 7, 9, 10, 12, 13):
         out = set()
-        kids = set(children(p))
+        kids = set(KIDS.get(oid, ())) if KIDS is not None else set(children(p))
         if broad and t in (10, 12, 13):
             # Music containers also reference segments/tracks outside the child list
             # (transition rules / bridge segments, decision-tree playlists). Over-inclusive (also hits transition
@@ -135,6 +161,7 @@ print('sources linked: direct', sum(v == 'direct' for v in src_link.values()),
 def safe(s): return re.sub(r'[^A-Za-z0-9_()\-]+', '_', s)[:120]
 rows = []
 media_dir = os.path.join(root, 'media')
+if not os.path.isdir(media_dir): media_dir = root     # Home Circuit: streamed .wem next to the banks
 loose = []
 for f in glob.glob(os.path.join(media_dir, '**/*.wem'), recursive=True):
     rel = os.path.relpath(f, media_dir)

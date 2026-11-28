@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Extract a Star Fox (2026) VZIP data.zip with real file names.
+"""Extract a Star Fox (2026) VZIP data.zip with real file names (also Mario Kart Live: Home Circuit's older index:
+its base game names entries by path, its update by hex key like Star Fox; pass that game's names file).
 
 usage: python -I tools/extract.py <data.zip> <out_dir> [--names tools/names.json] [--filter SUBSTR] [--list]
 
@@ -30,7 +31,7 @@ def main():
     ap.add_argument('--filter', default=None, help='only extract paths containing this substring')
     ap.add_argument('--list', action='store_true', help='only write manifest, no data')
     a = ap.parse_args()
-    names = json.load(open(a.names))
+    names = json.load(open(a.names)) if os.path.exists(a.names) else {}
     z = VZip(a.archive)
     out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
     groups = {}
@@ -38,7 +39,8 @@ def main():
     rows = []; done = 0
     for off in sorted(groups):
         es = groups[off]
-        named = [names[e['name']] for e in es if e['name'] in names]
+        # an entry named by its path (Home Circuit base game) is its own name
+        named = [names.get(e['name']) or e['name'] for e in es if e['name'] in names or '/' in e['name']]
         data = None; targets = []
         if named:
             targets = sorted(set(named))
@@ -55,7 +57,7 @@ def main():
                 with open(dst, 'wb') as fh: fh.write(data)
         primary = targets[0] if targets else ''
         for e in es:
-            p = names.get(e['name'])
+            p = names.get(e['name']) or (e['name'] if '/' in e['name'] else None)
             rows.append([e['name'], p or '', 'named' if p else ('alias' if named else 'unnamed'),
                          primary if not p else '', e['offset'], e['csize'], e['usize']])
         done += 1

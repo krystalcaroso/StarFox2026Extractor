@@ -353,6 +353,8 @@ def main():
     ap.add_argument('--min-coverage', type=float, default=0.5,
                     help='skip animations whose best model has fewer than this fraction of their bones')
     a = ap.parse_args()
+    import typedb
+    typedb.use_for(a.extracted)       # the game's own reflection database (Mario Kart Live: Home Circuit)
     import granny_anim as G
     files = sorted(os.path.join(dp, f) for dp, dn, fn in os.walk(os.path.join(a.extracted, 'data'))
                    for f in fn if f.endswith(SUFFIXES) and not f.startswith('._'))

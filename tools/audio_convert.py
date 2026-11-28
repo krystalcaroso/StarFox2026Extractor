@@ -13,6 +13,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('plan'); ap.add_argument('out')
 ap.add_argument('--vgmstream', required=True)
 ap.add_argument('--ffmpeg', default='ffmpeg')
+ap.add_argument('--album', default='Star Fox (2026)', help='album tag prefix (default: Star Fox (2026))')
 ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
 ap.add_argument('--limit', type=int, default=0)
 ap.add_argument('--filter', default=None, help='only rows whose flac path contains this')
@@ -49,7 +50,7 @@ def convert(r):
     events = r['events'].split(';') if r['events'] else []
     title = r.get('line_id') or (events[0] if events else 'source %s' % r['source_id'])
     tags = ['-metadata', 'title=%s' % title,
-            '-metadata', 'album=Star Fox (2026) - %s' % (r['banks'].split(';')[0] if r['banks'] else 'unreferenced'),
+            '-metadata', 'album=%s - %s' % (a.album, r['banks'].split(';')[0] if r['banks'] else 'unreferenced'),
             '-metadata', 'WWISE_SOURCE_ID=%s' % r['source_id'],
             '-metadata', 'WWISE_EVENTS=%s' % r['events'],
             '-metadata', 'WWISE_BANKS=%s' % r['banks']]

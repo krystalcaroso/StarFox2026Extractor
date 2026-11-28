@@ -9,6 +9,11 @@ Tiling: NVIDIA block-linear. GOB = 64 bytes x 8 rows (512 B); blocks are 2^(layo
 (reduced per mip while the mip is at most half a block tall). mip_offsets give each mip's start.
 Pixels: BCn via Pillow's 'bcn' decoder; the packed component swizzle (identity/zero/one/r/g/b/a) is applied,
 alpha is dropped when the source had none, greyscale results are written as L.
+
+Mario Kart Live: Home Circuit (older engine, Switch 1): the texture's fields are arrays with one entry per backend
+(slot 1 = NVN) instead of backend[8]; the pixels are in the image itself (the `gpu-texture-nvn` segment's
+_vrender_nvn_texture_t buffer, base64 `buffer.data` in the base game's JSON .import files); Tegra X1 GOB order.
+Its reflection database is selected from the `extracted` argument (typedb.use_for).
 """
 import argparse, os, struct, sys, zlib
 from concurrent.futures import ProcessPoolExecutor
@@ -41,19 +46,26 @@ def gob_table():
     return ((x % 64) // 32) * 256 + ((y % 8) // 4) * 128 + ((x % 32) // 16) * 64 + ((y % 4) // 2) * 32 + (y % 2) * 16 + (x % 16)
 GOB = gob_table()
 
+def gob_table_x1():
+    """Tegra X1 (Switch 1) GOB: 16-byte sectors addressed by bits y0, x16, y1, y2, x32 (low -> high)."""
+    y = np.arange(8)[:, None]; x = np.arange(64)[None, :]
+    return ((x % 64) // 32) * 256 + ((y % 8) // 2) * 64 + ((x % 32) // 16) * 32 + (y % 2) * 16 + (x % 16)
+GOB_X1 = gob_table_x1()
+HC_NVN = 1      # Home Circuit per-backend arrays: slot 1 = NVN (the only slot with a block-linear layout)
+
 def block_height_for(rows, bh):
     """NVIDIA mip rule: shrink block height (in GOBs) while the mip is at most half a block tall."""
     while bh > 1 and rows <= (bh * 8) // 2: bh //= 2
     return bh
 
-def deswizzle(data, off, w_el, h_el, bpe, bh):
+def deswizzle(data, off, w_el, h_el, bpe, bh, gob=None):
     row_bytes = w_el * bpe
     gobs_x = (row_bytes + 63) // 64
     block_rows = 8 * bh
     ys = np.arange(h_el)[:, None]
     xb = (np.arange(w_el) * bpe)[None, :]
     addr = ((ys // block_rows) * gobs_x * 512 * bh + (xb // 64) * 512 * bh + ((ys % block_rows) // 8) * 512
-            + GOB[ys % 8, xb % 64])
+            + (GOB if gob is None else gob)[ys % 8, xb % 64])
     size = ((h_el + block_rows - 1) // block_rows) * gobs_x * 512 * bh
     src = np.frombuffer(data, np.uint8, min(size, len(data) - off), off)
     if src.size < size: src = np.concatenate([src, np.zeros(size - src.size, np.uint8)])
@@ -149,7 +161,56 @@ def save(a, kind, has_alpha, out_base):
     os.replace(p + '.part', p)
     return p
 
+def hc_texture(imp):
+    """Home Circuit texture -> (t, be, raw): be shaped like Star Fox's backend[8], raw = the NVN pixel buffer.
+    Binary vbin-1 .import (update) or vjson text (base game, pixels as base64)."""
+    import base64, json
+    data = open(imp, 'rb').read()
+    if data[:1] == b'{':
+        j = json.loads(data)
+        objs = [o for sg in j['segments'] for k in ('exported_objects', 'common_objects') for o in sg.get(k) or []]
+        t = next((o for o in objs if o.get('$debug_type_name') == '_vrender_texture_t'), None)
+        nvn = next((o for o in objs if o.get('$debug_type_name') == '_vrender_nvn_texture_t'), None)
+        if t is None or nvn is None: return None, None, None
+        raw = base64.b64decode(nvn['buffer']['data'])
+        swz = {}
+    else:
+        img, dec, res = vbin.decode_file(imp)
+        t = res[0]['value'] if res else None
+        if not t or t.get('$type') != '_vrender_texture_t' or 'format' not in t: return None, None, None
+        ref = (t.get('data') or {}).get('buffer_versions') or []
+        ref = ref[10] if len(ref) > 10 else None          # k_vrender_buffer_type_nvn
+        gb = next((b for n, b in img.segs if n == 'gpu-texture-nvn'), None)
+        if not isinstance(ref, dict) or '$ptr' not in ref or gb is None: return t, None, None
+        nvn = dec.decode_obj(gb, ref['$ptr'], vbin.T.by_name('_vrender_nvn_texture_t'), 0)
+        b, o = nvn['buffer']['seg_off']
+        raw = img.d[b + o:b + o + nvn['buffer']['size']]
+        swz = {c: t['swizzle_' + c][HC_NVN] for c in 'rgba' if 'swizzle_' + c in t}
+    i = HC_NVN
+    be = {'format': t['format'][i], 'width': t['width'][i], 'height': t['height'][i], 'depth': t['depth'][i],
+          'array_layers': t['array_layers'][i], 'mip_levels': t['mip_levels'][i],
+          'mip_offsets': t['mip_offsets'][i] if 'mip_offsets' in t else None,
+          'layout': t['layout'][i], 'data_sizes': len(raw), 'swizzle': swz}
+    if be['mip_offsets'] is None:            # base-game JSON has none: mips are packed back to back
+        fmt = be['format'].replace('k_vgpu_format_', '')
+        blk, bpe = FMT[fmt][:2] if fmt in FMT else (1, 4)
+        bh0 = 1 << (be['layout'] & 0xf); offs = [0]
+        for m in range(be['mip_levels']):
+            we = (max(1, be['width'] >> m) + blk - 1) // blk; he = (max(1, be['height'] >> m) + blk - 1) // blk
+            bh = block_height_for(he, bh0)
+            offs.append(offs[-1] + ((he + 8 * bh - 1) // (8 * bh)) * ((we * bpe + 63) // 64) * 512 * bh)
+        be['mip_offsets'] = offs[:-1]
+    return t, be, raw
+
 def export(imp, out_base, mips=False):
+    gob = None
+    if open(imp, 'rb').read(1) == b'{' or b'vbin-1' in open(imp, 'rb').read(0x1000):
+        t, be, raw = hc_texture(imp)          # Mario Kart Live: Home Circuit
+        if t is None: return 'skip', 'not a texture'
+        if be is None: return 'fail', '%s: no NVN data' % imp
+        gob = GOB_X1
+        t = dict(t, tiling=t.get('tiling', 'k_vgpu_tiling_optimal'), source_has_alpha=t.get('source_has_alpha', True))
+        return _export(t, be, raw, out_base, mips, gob, imp)
     img, dec, res = vbin.decode_file(imp)
     t = res[0]['value'] if res else None
     if not t or t.get('$type') != '_vrender_texture_t': return 'skip', 'not a texture'
@@ -160,6 +221,14 @@ def export(imp, out_base, mips=False):
         return 'fail', '%s: unsupported type %s d=%s layers=%s' % (imp, t['type'], be['depth'], be['array_layers'])
     raw = open(imp[:-len('.import')] + '.0.nvn_gen2.raw', 'rb').read()
     if len(raw) != be['data_sizes']: return 'fail', '%s: raw size %d != %d' % (imp, len(raw), be['data_sizes'])
+    return _export(t, be, raw, out_base, mips, None, imp)
+
+def _export(t, be, raw, out_base, mips, gob, imp):
+    """Decode mip 0 (all mips with mips=True) of BE's layout from RAW and save; gob None = Switch 2 order."""
+    fmt = be['format'].replace('k_vgpu_format_', '')
+    if fmt not in FMT: return 'fail', '%s: unsupported format %s' % (imp, fmt)
+    if t['type'] not in ('k_vgpu_texture_type_2d',) or be['depth'] != 1 or be['array_layers'] != 1:
+        return 'fail', '%s: unsupported type %s d=%s layers=%s' % (imp, t['type'], be['depth'], be['array_layers'])
     blk, bpe, _ = FMT[fmt]
     bh0 = 1 << (be['layout'] & 0xf)
     linear = t['tiling'] == 'k_vgpu_tiling_linear' or be['layout'] == 0
@@ -172,7 +241,7 @@ def export(imp, out_base, mips=False):
             buf = raw[off:off + we * he * bpe]
         else:
             bh = block_height_for(he, bh0)
-            buf, size = deswizzle(raw, off, we, he, bpe, bh)
+            buf, size = deswizzle(raw, off, we, he, bpe, bh, gob)
             nxt = be['mip_offsets'][mip + 1] if mip + 1 < be['mip_levels'] else None
             if mip == 0 and nxt and nxt != size:
                 return 'fail', '%s: mip0 size %d != next offset %d (bh=%d)' % (imp, size, nxt, bh)
@@ -211,6 +280,7 @@ if __name__ == '__main__':
     ap.add_argument('--filter'); ap.add_argument('-j', type=int, default=os.cpu_count() or 4)
     ap.add_argument('--force', action='store_true'); ap.add_argument('--mips', action='store_true')
     a = ap.parse_args()
+    vbin.T.use_for(a.extracted)
     jobs = []
     for dp, dn, fn in os.walk(os.path.join(a.extracted, 'data')):
         for f in fn:

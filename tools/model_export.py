@@ -248,6 +248,8 @@ def material_info(extracted, guid):
                             else: info['default_textures'] = unbound
                 for k, role in DEFAULT_TEX_SGS.get(os.path.basename(sg or ''), {}).items():   # generic binding names
                     if k in tex: tex.setdefault(role, tex.pop(k))                                 # with a known role
+                if 'texture_bindings' not in o and isinstance(o.get('textures'), list):
+                    tex.update(hc_textures(extracted, o, info))
                 info['textures'] = tex
                 for k in ('render_type', 'cull_mode', 'shadow_casting'):   # shadow_casting 'only': never drawn visibly
                     if k in o: info[k] = o[k]
@@ -256,6 +258,31 @@ def material_info(extracted, guid):
                 if isinstance(tint, dict) and {'x', 'y', 'z'} <= set(tint): info['glass_tint'] = [tint['x'], tint['y'], tint['z']]
     return info
 
+HC_SLOT_NAMES = {'albedo': '_albedo', 'normals': '_normals', 'roughness, metal, ao packmap': '_rmao', 'emissive': '_emissive'}
+
+def hc_textures(extracted, o, info):
+    """Mario Kart Live: Home Circuit material instance: `textures` [{texture, binding_location}] named by its .material
+    template's `texture_slot_names` (Albedo, Normals, 'Roughness, Metal, AO Packmap', Emissive -> the Star Fox binding
+    names); unbound slots take the template's textures. The template is recorded as `material_template`."""
+    tp = GUIDS.get(o.get('material') or '')
+    tj = _json(os.path.join(extracted, tp.lstrip('/'))) if tp else None
+    t = tj['segments'][0]['exported_objects'][0] if tj else {}
+    names = t.get('texture_slot_names') or []
+    if tp: info['material_template'] = tp
+    if not info.get('uniforms'): info['uniforms'] = {}
+    for k, v in (t.get('default_uniform_buffer_data') or {}).items():
+        if k != 'vtable': info['uniforms'].setdefault(k, v)
+    tex = {}
+    for src in (t.get('textures') or [], o['textures']):        # template defaults, then the instance's own
+        for b in src:
+            if not isinstance(b, dict) or not b.get('texture'): continue
+            i = b.get('binding_location', 0)
+            nm = names[i] if i < len(names) else 'texture_%d' % i
+            key = HC_SLOT_NAMES.get(nm.lower(), '_' + re.sub(r'[^a-z0-9]+', '_', nm.lower()).strip('_'))
+            tex[key] = GUIDS.get(b['texture'], b['texture'])
+    info['texture_slot_names'] = names
+    return tex
+
 def build_links(extracted):
     """Scan .model assets: model GUID -> material overrides per slot."""
     for dp, dn, fn in os.walk(os.path.join(extracted, 'data')):
@@ -263,15 +290,18 @@ def build_links(extracted):
             if not f.endswith('.model') or f.startswith('._'): continue
             j = _json(os.path.join(dp, f))
             if not j: continue
-            for o in j['segments'][0].get('exported_objects', []):
-                mg = o.get('model')
-                if not mg: continue
-                slots = {}
-                for mo in o.get('material_overrides', []):
-                    ent = {'name': mo.get('name'), 'material_guid': mo.get('material')}
-                    slots[mo.get('slot', 0)] = ent
-                    if mo.get('name_hash') is not None: slots[('hash', mo['name_hash'])] = ent
-                LINKS.setdefault(mg, []).append(('/' + os.path.relpath(os.path.join(dp, f), extracted), slots))
+            for o0 in j['segments'][0].get('exported_objects', []):
+                # Mario Kart Live: Home Circuit keeps {model, material_overrides} per entry of `lods`
+                # (Star Fox .model files may also have `lods`, holding only LOD thresholds)
+                for o in [o0] + [l for l in o0.get('lods') or [] if isinstance(l, dict) and l.get('model')]:
+                    mg = o.get('model')
+                    if not mg: continue
+                    slots = {}
+                    for mo in o.get('material_overrides', []):
+                        ent = {'name': mo.get('name'), 'material_guid': mo.get('material')}
+                        slots[mo.get('slot', 0)] = ent
+                        if mo.get('name_hash') is not None: slots[('hash', mo['name_hash'])] = ent
+                    LINKS.setdefault(mg, []).append(('/' + os.path.relpath(os.path.join(dp, f), extracted), slots))
 
 EXTRACTED = [None]
 FUR = [True]
@@ -358,6 +388,18 @@ def special_material(extras, tex, has_base):
         greyscale): the mask x the `opacity` uniform baked into the colour texture's alpha (the other cloudcard
         graphs bind one RGBA texture)"""
     u = extras.get('uniforms') or {}
+    hc = os.path.basename(extras.get('material_template') or '')
+    if hc.startswith('main'):
+        # Home Circuit main*.material (same family as Star Fox's main shader graph, not disassembled for this game):
+        # albedo x color (rgba), uv x uv_scale
+        col = u.get('color') if isinstance(u.get('color'), dict) else {}
+        f = [float(col.get(c, 1.0)) for c in 'xyzw']
+        out = {'note': {'hc_main_tint': 'baseColorFactor = color, texture transform = uv_scale (inferred, as Star Fox main)'}}
+        if any(abs(x - 1.0) > 1e-4 for x in f): out['base_factor'] = f
+        uvs = u.get('uv_scale') if isinstance(u.get('uv_scale'), dict) else {}
+        sx, sy = float(uvs.get('x', 1.0)), float(uvs.get('y', 1.0))
+        if abs(sx - 1) > 1e-4 or abs(sy - 1) > 1e-4: out['base_xf'] = {'scale': [sx, sy]}
+        return out if len(out) > 1 else None
     sg = os.path.basename(extras.get('shader_graph') or '')
     if sg.startswith('main') and ('MainValue' in u or 'color' in u):
         # main*.shader_graph (nvdisasm of main: 0x08e0-0x0a90): albedo = texture x color.rgb x MainValue, alpha x color.w;
@@ -471,6 +513,43 @@ def decode_drawcall(m, dc, raw):
         out['morphs'][bs['model_blendshape_index']] = t
     return out
 
+def slot_name(n):
+    """Material slot name: a string (Star Fox) or a NUL-padded char array (Home Circuit)."""
+    if isinstance(n, list): return bytes(x for x in n if isinstance(x, int)).split(b'\0')[0].decode('utf-8', 'replace')
+    return n
+
+def hc_raw(img, dec, dc):
+    """Home Circuit draw call vertex/index data: buffer_versions[10] (nvn) -> _vrender_nvn_buffer_t in segment gpu-nvn."""
+    ref = dc['data_buffer']['data']['buffer_versions'][10]
+    gb = next(b for n, b in img.segs if n == 'gpu-nvn')
+    o = dec.decode_obj(gb, ref['$ptr'], vbin.T.by_name('_vrender_nvn_buffer_t'), 0)
+    b, so = o['buffer']['seg_off']
+    return img.d[b + so:b + so + o['buffer']['size']]
+
+def decode_drawcall_hc(m, dc, raw):
+    """Mario Kart Live: Home Circuit pctns / pctn draw call. vertex_data_stream_offsets[9]: indices, P snorm16x4
+    (quantized like Star Fox; w = tangent handedness), C rgba8, UV half4 (uv0 xy, uv1 zw), half4 (uv2/uv3, usually
+    constant, not exported), normal half2 and tangent half2 (octahedral, [0,1]), W u8x4 (sum 255), J u8x4. pctn has
+    no W/J (their offsets equal the end)."""
+    so = dc['vertex_data_stream_offsets']; n = dc['vertex_count']; ic = dc['index_count']
+    isz = so[1] - so[0]
+    iw = 4 if isz >= 4 * ic else 2
+    out = {'indices': np.frombuffer(raw, '<u4' if iw == 4 else '<u2', ic, so[0]).astype(np.uint32), 'morphs': {}}
+    p = np.frombuffer(raw, '<i2', n * 4, so[1]).reshape(n, 4).astype(np.float64) / 32767.0
+    out['POSITION'] = (p[:, :3] * axes(m['quantization_scale']) + axes(m['quantization_offset'])).astype(np.float32)
+    hand = np.where(p[:, 3] < 0, 1.0, -1.0).astype(np.float32)
+    out['COLOR'] = np.frombuffer(raw, 'u1', n * 4, so[2]).reshape(n, 4)
+    t = np.frombuffer(raw, '<f2', n * 4, so[3]).reshape(n, 4).astype(np.float32)
+    out['TEXCOORD_0'] = np.ascontiguousarray(t[:, :2])
+    if np.ptp(t[:, 2:], axis=0).max() > 1e-6: out['TEXCOORD_1'] = np.ascontiguousarray(t[:, 2:])
+    out['NORMAL'] = oct_decode(np.frombuffer(raw, '<f2', n * 2, so[5]).reshape(n, 2).astype(np.float32))
+    tan = oct_decode(np.frombuffer(raw, '<f2', n * 2, so[6]).reshape(n, 2).astype(np.float32))
+    out['TANGENT'] = np.concatenate([tan, hand[:, None]], 1).astype(np.float32)
+    if so[8] > so[7] and len(raw) >= so[8] + 4 * n:
+        out['WEIGHTS_0'] = np.frombuffer(raw, 'u1', n * 4, so[7]).reshape(n, 4)
+        out['JOINTS_0'] = np.frombuffer(raw, 'u1', n * 4, so[8]).reshape(n, 4)
+    return out
+
 def glass_factor(uniforms, current):
     """baseColorFactor for a blended material without a colour texture (windshields, windows, visors): the shader's own
     colour and opacity uniforms, else the current colour, mostly clear."""
@@ -498,9 +577,11 @@ def export(imp_path, out_path, all_lods=False, extracted=None, pick=None):
     m = models[0]
     stem = imp_path[:-len('.import')]
     dcs = m['draw_calls']
-    lodb = m['dc_source_lod_levels']
+    lodb = m.get('dc_source_lod_levels')
     if isinstance(lodb, dict) and '$bytes' in lodb:
         b, o, n = lodb['$bytes']; lods = list(img.d[b + o:b + o + n])
+    elif 'dc_source_lod_levels' not in m and all('source_lod_level' in dc for dc in dcs):
+        lods = [max(0, int(dc['source_lod_level'])) for dc in dcs]      # Home Circuit
     else:
         lods = [0] * len(dcs)
     if len(lods) != len(dcs): lods = [0] * len(dcs)
@@ -508,7 +589,7 @@ def export(imp_path, out_path, all_lods=False, extracted=None, pick=None):
     root = G.node(name=os.path.basename(stem), rotation=[-0.70710678, 0, 0, 0.70710678])
     g['scenes'][0]['nodes'].append(root)
     # materials: slot names from the mesh; real materials from the .model asset(s) that use this mesh
-    slots = {s['slot']: s['name'] for s in m['material_slots']}
+    slots = {s['slot']: slot_name(s['name']) for s in m['material_slots']}
     slot_ref = {s['slot']: (s['material'] or {}).get('$ref', '') for s in m['material_slots']}
     slot_hash = {s['slot']: s.get('name_hash') for s in m['material_slots']}
     links = LINKS.get(img.exports[0], []) if img.exports else []
@@ -691,10 +772,13 @@ def export(imp_path, out_path, all_lods=False, extracted=None, pick=None):
             if mi0 is not None and (g['materials'][mi0].get('extras') or {}).get('render_type') == 'k_vrender_material_type_disabled':
                 stats['disabled'] = stats.get('disabled', 0) + 1   # engine never draws these (e.g. disabled.material_instance)
                 continue
-            raw_path = '%s.%d.nvn_gen2.raw' % (stem, i)
-            if not os.path.exists(raw_path): raise FileNotFoundError(raw_path)
-            raw = open(raw_path, 'rb').read()
-            v = decode_drawcall(m, dc, raw)
+            if img.version == 1:                  # Home Circuit: the vertex data is in the image's gpu-nvn segment
+                v = decode_drawcall_hc(m, dc, hc_raw(img, dec, dc))
+            else:
+                raw_path = '%s.%d.nvn_gen2.raw' % (stem, i)
+                if not os.path.exists(raw_path): raise FileNotFoundError(raw_path)
+                raw = open(raw_path, 'rb').read()
+                v = decode_drawcall(m, dc, raw)
             fs = furshell.get(dc['material_slot_index']) if material(dc['material_slot_index']) is not None else None
             shell_h = None
             if fs and 'COLOR' in v and 'NORMAL' in v and 'TEXCOORD_0' in v:
@@ -809,7 +893,10 @@ def export(imp_path, out_path, all_lods=False, extracted=None, pick=None):
 
 def init(ext, texdir=None, fur=True, fur_factors=True):
     TEXDIR[0] = texdir; EXTRACTED[0] = ext; FUR[0] = fur; FUR_FACTORS[0] = fur_factors
-    GUIDS.update(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'work', 'guid_index.json'))))
+    vbin.T.use_for(ext)
+    gp = os.path.join(ext, '..', 'work', 'guid_index.json')      # the game's own index, beside its extracted/ folder
+    if not os.path.exists(gp): gp = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'work', 'guid_index.json')
+    GUIDS.update(json.load(open(gp)))
     build_links(ext)
 
 def job(args):
@@ -831,6 +918,7 @@ if __name__ == '__main__':
     ap.add_argument('--fur-baked-colors', action='store_true',
                     help='bake fur-card colours into tinted textures (for viewers that ignore baseColorFactor)')
     a = ap.parse_args()
+    vbin.T.use_for(a.extracted)
     only = {l.strip() for l in open(a.list) if l.strip()} if a.list else None
     jobs = []
     for dp, dn, fn in os.walk(os.path.join(a.extracted, 'data')):

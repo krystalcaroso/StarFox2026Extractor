@@ -29,6 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from anim_export import read_glb, write_glb
 
 TRANSFORM = '00000001-0000-0000-4ceb-d2a532c085ba'
+TRANSFORM_HC = '00000001-00000000-d2a5eb4c-32c085ba'    # the same type hash in Mario Kart Live: Home Circuit's GUID format
+TRANSFORMS = (TRANSFORM, TRANSFORM_HC)
 PREFAB = '/data/game/scripts/prefab.vscript.import'
 SKIP_WORDS = ('prewarm', 'preload', 'super_package', 'super_level')
 MAX_DEPTH = 24
@@ -54,6 +56,8 @@ def model_asset(guid):
         if p and p.endswith('.model'):
             j = _json(os.path.join(EXT[0], p.lstrip('/')))
             for o in (j or {}).get('segments', [{}])[0].get('exported_objects', []):
+                if not o.get('model'):       # Home Circuit: {model, material_overrides} per entry of `lods`
+                    o = next((l for l in o.get('lods') or [] if isinstance(l, dict) and l.get('model')), o)
                 if o.get('model'):
                     r = (p, o['model'], {mo.get('name'): mo.get('material') for mo in o.get('material_overrides', [])})
                     break
@@ -106,8 +110,33 @@ class Node:
 
 def comp_fields(c, ovs):
     o = ovs.get(c.get('$guid'))
-    if not o: return c
-    c = dict(c); c.update(o); return c
+    if o: c = dict(c); c.update(o)
+    return hc_fields(c)
+
+HC_MODEL_FIELDS = {'initial_model': '_model', 'initial_pivot_position': 'pivot_position',
+                   'initial_pivot_rotation': 'pivot_rotation', 'initial_pivot_scale': 'pivot_scale',
+                   'initial_visible': 'visible'}
+HC_TRANSFORM_FIELDS = {'initial_position': 'position', 'initial_rotation': 'rotation', 'initial_scale': 'scale'}
+
+def hc_fields(c):
+    """Mario Kart Live: Home Circuit spells component fields `initial_*`: model components (initial_model,
+    initial_pivot_*, initial_visible, one slot override in initial_override_material_instance /
+    initial_override_slot_name_string) and transforms (initial_position / rotation / scale). Renamed to the Star Fox
+    names; Star Fox components (which never have these keys) come back unchanged."""
+    if 'initial_model' in c and '_model' not in c:
+        c = dict(c)
+        for k, v in HC_MODEL_FIELDS.items():
+            if k in c and v not in c: c[v] = c[k]
+        names, mis = c.get('initial_override_slot_name_string'), c.get('initial_override_material_instance')
+        if names and mis:                    # one slot, or parallel lists of slots and materials
+            if not isinstance(names, list): names, mis = [names], [mis]
+            c['material_slot_overrides'] = list(c.get('material_slot_overrides') or []) + [
+                {'slot_name': n, 'material_instance': m} for n, m in zip(names, mis) if isinstance(n, str) and isinstance(m, str)]
+    elif c.get('vtable') == TRANSFORM_HC and not any(k in c for k in HC_TRANSFORM_FIELDS.values()):
+        c = dict(c)
+        for k, v in HC_TRANSFORM_FIELDS.items():
+            if k in c: c[v] = c[k]
+    return c
 
 def uniform_overrides(c):
     """A model component's per-placement material uniform overrides -> {slot: {uniform: value}}: parallel lists
@@ -124,7 +153,7 @@ def uniform_overrides(c):
 def build_entity(e, ovs, stack, stats, hidden):
     if e.get('disabled'): return None
     comps = [comp_fields(c, ovs) for c in e.get('components') or [] if isinstance(c, dict)]
-    tr = next((c for c in comps if c.get('vtable') == TRANSFORM), {})
+    tr = next((c for c in comps if c.get('vtable') in TRANSFORMS), {})
     M = trs(vec(tr.get('position'), 'xyz', 0.0), quat(tr.get('rotation')), vec(tr.get('scale'), 'xyz', 1.0))
     node = Node(e.get('name') or 'entity', M)
     node.guid = e.get('guid')    # cinematics destroy / show level entities by guid (cinematic_export env_destroys)
@@ -150,7 +179,11 @@ def build_entity(e, ovs, stack, stats, hidden):
             if not lp: continue
             if lp in stack or len(stack) > MAX_DEPTH: stats['cycles'] += 1; continue
             sub = {}
-            for o in c.get('prefab_overrides') or []:
+            ovl = c.get('prefab_overrides')
+            if ovl is None and isinstance(c.get('overrides'), dict):   # Home Circuit: {overrides: [{component: guid}]}
+                ovl = [dict(o, component={'guid': o['component']}) if isinstance(o.get('component'), str) else o
+                       for o in c['overrides'].get('overrides') or [] if isinstance(o, dict)]
+            for o in ovl or []:
                 cg = (o.get('component') or {}).get('guid')
                 if cg and o.get('field_name'): sub.setdefault(cg, {})[o['field_name']] = ov_value(o.get('value_storage'))
             for cg, f in ovs.items():          # overrides from further out win
@@ -433,7 +466,9 @@ class Out:
 # ---- driver ---------------------------------------------------------------------------------------------------------
 def init(ext, models, tex):
     EXT[0] = ext; MODELS[0] = models; TEX[0] = tex
-    G.update(json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'work', 'guid_index.json'))))
+    gp = os.path.join(ext, '..', 'work', 'guid_index.json')      # the game's own index, beside its extracted/ folder
+    if not os.path.exists(gp): gp = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'work', 'guid_index.json')
+    G.update(json.load(open(gp)))
     import model_export as ME
     ME.EXTRACTED[0] = ext; ME.TEXDIR[0] = tex; ME.GUIDS.update(G)
 
@@ -479,6 +514,8 @@ def main():
     ap.add_argument('-j', type=int, default=os.cpu_count() or 4); ap.add_argument('--force', action='store_true')
     a = ap.parse_args()
     ext = os.path.abspath(a.extracted)
+    import typedb
+    typedb.use_for(ext)
     if a.levels: levels = ['/' + p.lstrip('/') for p in a.levels]
     elif a.filter:
         levels = sorted('/' + os.path.relpath(os.path.join(dp, f), ext) for dp, dn, fn in os.walk(os.path.join(ext, 'data'))

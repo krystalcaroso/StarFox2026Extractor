@@ -1,4 +1,5 @@
-"""Minimal Wwise soundbank (v154) parser for Star Fox (2026) banks."""
+"""Minimal Wwise soundbank parser: v154 (Star Fox (2026)); v140 (Mario Kart Live: Home Circuit) for the parts the
+exporters use (sections, objects, sounds, events, actions; music tracks via music_track_sources(version=140))."""
 import struct
 
 def fnv1_32(s):
@@ -65,14 +66,31 @@ class Bank:
         return atype, target
 
     @staticmethod
-    def music_track_sources(payload):
+    def music_track_sources(payload, version=None):
         # v154: u32 numSources, then AkBankSourceData (14 bytes) each (verified on all 287 tracks)
-        n = struct.unpack_from('<I', payload, 0)[0]
+        # v140 (Mario Kart Live: Home Circuit): a u8 flags byte first (528 of 530 sources found in the media)
+        o = 1 if version is not None and version <= 140 else 0
+        n = struct.unpack_from('<I', payload, o)[0]
         out = []
         for i in range(n):
-            plugin, stream, sid, size, bits = struct.unpack_from('<IBIIB', payload, 4 + i * 14)
+            plugin, stream, sid, size, bits = struct.unpack_from('<IBIIB', payload, o + 4 + i * 14)
             out.append(sid)
         return out
+
+    # v140 (Home Circuit): offset of NodeBaseParams in each hierarchy object (sound: after its 14-byte source;
+    # music nodes: after a u8 flags byte)
+    _NB_OFF_140 = {2: 14, 5: 0, 6: 0, 7: 0, 9: 0, 10: 1, 12: 1, 13: 1}
+
+    @staticmethod
+    def parent_v140(ty, payload):
+        """v140 directParentID of a sound / container / music node, else None. NodeBaseParams: u8 overrideFx, u8 numFx,
+        [u8 bypass + numFx x 7 bytes], 3 flag bytes, u32 overrideBus, u32 parent. Checked on Home Circuit's banks: 5,586
+        of 5,646 parents list the object back, 44 are roots (0); the other 16 are plugin sounds whose parent is elsewhere.
+        (v154's child lists are read by `children`; this is for banks where that heuristic picks a switch-group list.)"""
+        o = Bank._NB_OFF_140.get(ty)
+        if o is None or len(payload) < o + 2: return None
+        nfx = payload[o + 1]; o += 2 + (1 + 7 * nfx if nfx else 0) + 7
+        return struct.unpack_from('<I', payload, o)[0] if len(payload) >= o + 4 else None
 
     def children(self, payload):
         """Heuristic: last 'u32 count + count known object ids' run in the payload."""

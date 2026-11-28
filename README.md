@@ -342,3 +342,28 @@ Options:
 | `--only A,B` | Only check these output folders |
 | `--report PATH` | Write the report here instead of `work/check_outputs.csv` |
 | `-j N` | Number of parallel processes |
+
+## 7. Mario Kart Live: Home Circuit (textures, models, animations, levels, audio and fonts)
+
+Home Circuit (Switch 1) runs an older version of the same engine. The exporters below also read it; they detect the older formats themselves, so the Star Fox commands above are unchanged. Keep its files in their own folder, e.g. `MKLHC/`.
+
+```
+.venv/bin/python -I tools/extract.py <update romfs>/data.zip MKLHC/extracted --names tools/names_mklhc.json
+.venv/bin/python -I tools/texture_export.py MKLHC/extracted MKLHC/textures_out
+.venv/bin/python -I tools/guid_index.py MKLHC/extracted MKLHC/work/guid_index.json
+.venv/bin/python -I tools/model_export.py MKLHC/extracted MKLHC/models_out --textures MKLHC/textures_out
+.venv/bin/python -I tools/anim_export.py MKLHC/extracted MKLHC/models_out MKLHC/anims_out
+.venv/bin/python -I tools/level_export.py MKLHC/extracted MKLHC/models_out MKLHC/textures_out MKLHC/levels_out
+.venv/bin/python -I tools/audio_map.py MKLHC/extracted MKLHC/audio_wem/embedded MKLHC/audio_plan.csv
+.venv/bin/python -I tools/audio_convert.py MKLHC/audio_plan.csv MKLHC/audio_out --vgmstream bin/vgmstream/vgmstream-cli --album "Mario Kart Live: Home Circuit"
+.venv/bin/python -I tools/font_export.py MKLHC/extracted MKLHC/fonts_out
+```
+
+* The base game's `data.zip` stores real paths, so it needs no names file: `tools/extract.py <base romfs>/data.zip MKLHC/extracted_v0`. Its assets are JSON; `texture_export.py` reads those too.
+* `tools/names_mklhc.json` names 12,182 of the update's 12,211 files.
+* `texture_export.py` uses the game's own type database, `MKLHC/extracted/data/game/types.c.import`, found from its first argument.
+* The update (v196608): 3,656 textures and 403 models (characters in every costume, karts, items, track pieces, effects), skinned where the game skins them, with their materials. `model_export.py` reads the GUID index from the `work/` folder beside its first argument. Animations: 1,250 of the 1,253 clips, each with its matched model (characters, karts, items); the 3 paint-bucket clips drive bones their rig lacks.
+* Levels: 95 of the 108 levels the game loads directly, 287 placed models in all: 54 gates (start gates and the themed gates in their variants), the hub world, 30 costume-kart levels with one kart each (`kart_<costume>_<mario|luigi>_dv`), and 10 character and kart scenes. The other 13 hold no models (scripts, effect references and loaders; the Thwomp level, for one, places only PopcornFX effects, which aren't exported). `level_export.py` reads the GUID index from the `work/` folder beside its first argument.
+* Audio: all 2,060 sounds (5.7 hours, 2.0 GB of FLAC), in `default_sound_bank/` and `_unreferenced/`. 1,944 are linked to an event; 1,784 of those are named after one (446 of the 552 event names are known, from `tools/wwise_names_mklhc.txt`), e.g. `vo_overtake__316163610.flac`, `get_coin_09__705582997.flac`; the others keep `event_<id>`. The 712 voice clips (`vo_*`, 22 call-outs) have no subtitles, and their file names don't say which character speaks. The game has no dialogue files (`.locs`), so there is no text to export.
+* Fonts: the 10 original font files, unchanged: Nintendo's NewRodin and PointNum UI fonts, the Korean and Chinese fonts (AsiaKDREAM3, DFPHeiW7-GB, DFPHeiBold-B5), Droid Sans, IBM Plex Mono and the two Font Awesome icon fonts. Like the game's own copies, they are subsets (`.reduced`).
+* Not supported yet: effects (PopcornFX), timelines (UI and HUD animations; there are no story cutscenes), the `movie/sizzle.h264` video, shaders.

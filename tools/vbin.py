@@ -11,6 +11,8 @@ Tagged 64-bit values (high 16 bits):
   0x9000+k pointer into segment k (0 = default, 1 = gpu)
   0xbfff  index into the rtti table (types and imported object GUIDs) - used by vtable and
           pointers to external objects
+Older engine (Mario Kart Live: Home Circuit) writes "vbin-1": same layout, other tags - 0x9fff same segment,
+0xa000+k segment k, 0xffff rtti index - and GUIDs printed as four u32le words (00000001-00000000-lo-hi for types).
 Vectors: {u64 ptr; i32 n; i32 -n; u64 0}. Strings (vstring): {u32 len|flags; ...} with either
 inline chars at +4 or {u32 cap; u64 ptr} when flag 0x40000000 is set.
 
@@ -26,15 +28,19 @@ class Image:
     def __init__(self, data):
         assert data[:4] == b'VIPR'
         self.d = data
-        p = data.find(b'GARD\0\0\0\0\0\0\0\0\x06\0\0\0vbin-2')
-        assert p > 0, 'no vbin-2 header'
+        p = data.find(b'GARD\0\0\0\0\0\0\0\0\x06\0\0\0vbin-2'); self.version = 2
+        if p < 0:
+            p = data.find(b'GARD\0\0\0\0\0\0\0\0\x06\0\0\0vbin-1'); self.version = 1
+        assert p > 0, 'no vbin-2 / vbin-1 header'
         self.hdr = p + 4
         # rtti table: vector at hdr+0x28 of {u64 kind(1 = type), u64 hash} or a 16-byte guid
+        # (vbin-1: 24-byte entries, the same 16 bytes then 8 more, e.g. 0 / 0x290 - not needed)
         rp, rn = self._vec(self.hdr, 0x28)
+        st = 24 if self.version == 1 else 16
         self.rtti = []
         for i in range(rn):
-            a, h = struct.unpack_from('<QQ', data, self.hdr + rp + 16 * i)
-            raw = data[self.hdr + rp + 16 * i:self.hdr + rp + 16 * i + 16]
+            a, h = struct.unpack_from('<QQ', data, self.hdr + rp + st * i)
+            raw = data[self.hdr + rp + st * i:self.hdr + rp + st * i + 16]
             self.rtti.append(('type', h) if a == 1 else ('guid', raw))
         self.segs = []
         q = p
@@ -46,7 +52,7 @@ class Image:
                 self.segs.append((data[q + 8:q + 8 + n].decode('ascii', 'replace'), q + 4))
         self.seg_names = [s[0] for s in self.segs]
         ep, en = self._vec(self.hdr, 0x40)
-        self.exports = [self.guid_str(data[self.hdr + ep + 16 * i:self.hdr + ep + 16 * i + 16]) for i in range(max(en, 0))]
+        self.exports = [self.guid(data[self.hdr + ep + 16 * i:self.hdr + ep + 16 * i + 16]) for i in range(max(en, 0))]
 
     def _vec(self, base, off):
         v, n = struct.unpack_from('<Qi', self.d, base + off)
@@ -59,11 +65,16 @@ class Image:
         e, f = struct.unpack_from('<HI', raw, 10)
         return '%08x-%04x-%04x-%s-%04x%08x' % (a, b, c, raw[8:10].hex(), e, f)
 
+    def guid(self, raw):
+        """GUID string in this image's engine version's own format (vbin-1: four u32le words)."""
+        if self.version == 1: return '%08x-%08x-%08x-%08x' % struct.unpack_from('<IIII', raw, 0)
+        return self.guid_str(raw)
+
     def rtti_name(self, i):
         if not (0 <= i < len(self.rtti)): return 'rtti#%d' % i
         k, v = self.rtti[i]
         if k == 'type': return T.tname(T.get(v))
-        return 'import:' + self.guid_str(v)
+        return 'import:' + self.guid(v)
 
 class Decoder:
     def __init__(self, img, max_array=None):
@@ -95,6 +106,8 @@ class Decoder:
         v = struct.unpack_from('<Q', self.d, segbase + off)[0]
         tag, low = v >> 48, v & M48
         if v == 0: return None, None
+        if self.img.version == 1:   # vbin-1 tags -> the vbin-2 meaning
+            tag = {0x9fff: 0x8fff, 0xffff: 0xbfff}.get(tag, tag - 0x1000 if 0xa000 <= tag < 0xa010 else 0)
         if tag == 0x8fff: return segbase, low
         if 0x9000 <= tag < 0x9010:
             k = tag - 0x9000
@@ -121,7 +134,7 @@ class Decoder:
         if k == 'builtin':
             n = t['name']
             if n == 'vstring': return self.vstring(base, off)
-            if n == 'guid': return Image.guid_str(self.d[a:a + 16])
+            if n == 'guid': return self.img.guid(self.d[a:a + 16])
             if n == 'buffer':
                 v = struct.unpack_from('<Q', self.d, a)[0]
                 size, flags = struct.unpack_from('<II', self.d, a + 16)
